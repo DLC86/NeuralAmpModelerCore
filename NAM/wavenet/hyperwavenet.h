@@ -65,6 +65,8 @@ struct HyperWaveNetConfig : public ModelConfig
   WaveNetConfig inner;
   std::vector<ParamSpec> params;
   nam::HypernetSpec hypernet;
+  // Set only by the strict JSON shape detector; direct configs retain the generic backend.
+  std::unique_ptr<ModelConfig> fast_audio_config;
 
   HyperWaveNetConfig() = default;
   HyperWaveNetConfig(HyperWaveNetConfig&&) = default;

@@ -7,6 +7,16 @@
   #ifndef NAM_A2_RING_MODE
     #define NAM_A2_RING_MODE 1
   #endif
+  #ifndef NAM_A2_FRAME_TILE
+    #if defined(_M_X64) || defined(__SSE2__)
+      #define NAM_A2_FRAME_TILE 4
+    #else
+      #define NAM_A2_FRAME_TILE 0
+    #endif
+  #endif
+  #if defined(_M_X64) || defined(__SSE2__)
+    #include <emmintrin.h>
+  #endif
 
   #include "a2_fast.h"
 
@@ -55,7 +65,7 @@ namespace
 // and K×1 convolutions follow the same convention (with K = 1 for 1×1).
 // =============================================================================
 template <int Channels>
-class A2FastModel : public DSP
+class A2FastModel : public DSP, public MutableWeights
 {
 public:
   static constexpr int kChannels = Channels;
@@ -67,6 +77,12 @@ public:
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
   int GetPrewarmSamples() override { return _prewarm_samples; }
+  void SetWeights(std::span<const float> weights) override
+  {
+    if (weights.size() != _weight_count)
+      throw std::invalid_argument("A2FastModel: incorrect weight count");
+    _load_weights(weights);
+  }
 
 protected:
   void SetMaxBufferSize(int maxBufferSize) override;
@@ -141,8 +157,9 @@ private:
   std::vector<float> _head_out; // float32 head output before writing to NAM_SAMPLE
 
   int _prewarm_samples = 0;
+  size_t _weight_count = 0;
 
-  void _load_weights(std::vector<float>& weights);
+  void _load_weights(std::span<const float> weights);
   void _ring_write(Layer& L, int num_frames);
   void _head_ring_write(int num_frames);
   void _layer_forward(int layer_idx, const float* cond, int num_frames);
@@ -171,6 +188,7 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
   }
 
   _load_weights(weights);
+  _weight_count = weights.size();
 
   // Receptive field = 1 (the sample being produced) + sum of per-layer lookbacks +
   // (head kernel - 1). The leading 1 matches the generic WaveNet's prewarm count
@@ -200,7 +218,7 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
 // We permute into column-major per-tap storage while reading.
 // -----------------------------------------------------------------------------
 template <int Channels>
-void A2FastModel<Channels>::_load_weights(std::vector<float>& weights)
+void A2FastModel<Channels>::_load_weights(std::span<const float> weights)
 {
   auto it = weights.begin();
   const auto end = weights.end();
@@ -557,52 +575,166 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   }
   else
   {
-    // Use Eigen's tuned 8x8 × 8xN GEMM for the whole block at once. Unlike a
-    // small-tile version, this hits Eigen's actual GEMM kernel (tuned for
-    // inner dimensions of ~64) rather than its tiny-matrix fallback path.
-    //
-    // Compile-time improvements over the generic WaveNet path:
-    //   - Channels and Bottleneck are template constants (no dynamic shape).
-    //   - Per-layer buffers are pre-sized at SetMaxBufferSize; nothing resizes
-    //     during process().
-    //   - No FiLM / gating / head1x1 / grouped-conv branches.
-    //   - No virtual dispatch / conditional on optional layer features.
-    //   - All conv + post-conv ops operate on the full block — even the
-    //     mixin, bias, activation, and 1x1 residual are Eigen block ops so
-    //     they vectorize the same way the GEMMs do.
-    using MatCC = Eigen::Matrix<float, Channels, Channels>;
-    using MatCDyn = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
-    using VecC = Eigen::Matrix<float, Channels, 1>;
-    using RowDyn = Eigen::Matrix<float, 1, Eigen::Dynamic>;
-
-    Eigen::Map<const VecC> conv_b_vec(L.conv_b.data());
-    Eigen::Map<const VecC> mixin_vec(L.mixin_w.data());
-    Eigen::Map<const MatCC> l1x1_mat(L.l1x1_w.data());
-    Eigen::Map<const VecC> l1x1_b_vec(L.l1x1_b.data());
-    Eigen::Map<const RowDyn> cond_row(cond, 1, num_frames);
-
-    Eigen::Map<MatCDyn> ztile(_z.data(), Channels, num_frames);
-    Eigen::Map<MatCDyn> hsum_block(_head_sum.data(), Channels, num_frames);
-    Eigen::Map<MatCDyn> lin_block(_layer_in.data(), Channels, num_frames);
-
-    ztile.setZero();
-
-    // Conv: one 8x8 × 8xN GEMM per tap.
-    for (int k = 0; k < K; k++)
+  #if NAM_A2_FRAME_TILE > 0
+    if (num_frames <= 32)
     {
-      const int tap_base = tap_base_phys(K - 1 - k);
-      Eigen::Map<const MatCC> W(&L.conv_w[static_cast<size_t>(k) * Channels * Channels]);
-      Eigen::Map<const MatCDyn> input_block(&L.history[static_cast<size_t>(tap_base) * Channels], Channels, num_frames);
-      ztile.noalias() += W * input_block;
+      // Multi-frame weight reuse adapted from mikeoliphant/NeuralAudio WaveNet.h
+      // (MIT, Copyright (c) 2024 Mike Oliphant). Keep independent frame
+      // accumulators in fixed aligned storage; no Eigen GEMM packing/allocation.
+      constexpr int T = NAM_A2_FRAME_TILE;
+      static_assert(T == 4 || T == 8, "Supported A2 frame tiles: 4 or 8");
+      int f = 0;
+      for (; f + T <= num_frames; f += T)
+      {
+        alignas(32) float a[T][Channels]{};
+    #if defined(_M_X64) || defined(__SSE2__)
+        if constexpr (T == 4)
+        {
+          __m128 a0 = _mm_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+          __m128 b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+          for (int k = 0; k < K; ++k)
+          {
+            const float* w = L.conv_w.data() + k * 64;
+            const float* h = L.history.data() + (tap_base_phys(K - 1 - k) + f) * 8;
+            for (int c = 0; c < 8; ++c)
+            {
+              const __m128 lo = _mm_loadu_ps(w + c * 8);
+              const __m128 hi = _mm_loadu_ps(w + c * 8 + 4);
+              const __m128 h0 = _mm_set1_ps(h[c]), h1 = _mm_set1_ps(h[8 + c]);
+              const __m128 h2 = _mm_set1_ps(h[16 + c]), h3 = _mm_set1_ps(h[24 + c]);
+              a0 = _mm_add_ps(a0, _mm_mul_ps(lo, h0));
+              b0 = _mm_add_ps(b0, _mm_mul_ps(hi, h0));
+              a1 = _mm_add_ps(a1, _mm_mul_ps(lo, h1));
+              b1 = _mm_add_ps(b1, _mm_mul_ps(hi, h1));
+              a2 = _mm_add_ps(a2, _mm_mul_ps(lo, h2));
+              b2 = _mm_add_ps(b2, _mm_mul_ps(hi, h2));
+              a3 = _mm_add_ps(a3, _mm_mul_ps(lo, h3));
+              b3 = _mm_add_ps(b3, _mm_mul_ps(hi, h3));
+            }
+          }
+          _mm_store_ps(a[0], a0);
+          _mm_store_ps(a[0] + 4, b0);
+          _mm_store_ps(a[1], a1);
+          _mm_store_ps(a[1] + 4, b1);
+          _mm_store_ps(a[2], a2);
+          _mm_store_ps(a[2] + 4, b2);
+          _mm_store_ps(a[3], a3);
+          _mm_store_ps(a[3] + 4, b3);
+        }
+        else
+    #endif
+        {
+          for (int k = 0; k < K; ++k)
+          {
+            const float* w = L.conv_w.data() + k * Channels * Channels;
+            const float* h = L.history.data() + (tap_base_phys(K - 1 - k) + f) * Channels;
+            for (int c = 0; c < Channels; ++c)
+            {
+              const float h0 = h[c], h1 = h[Channels + c];
+              const float h2 = h[2 * Channels + c], h3 = h[3 * Channels + c];
+              for (int o = 0; o < Channels; ++o)
+              {
+                const float wo = w[c * Channels + o];
+                a[0][o] += wo * h0;
+                a[1][o] += wo * h1;
+                a[2][o] += wo * h2;
+                a[3][o] += wo * h3;
+                if constexpr (T == 8)
+                {
+                  a[4][o] += wo * h[4 * Channels + c];
+                  a[5][o] += wo * h[5 * Channels + c];
+                  a[6][o] += wo * h[6 * Channels + c];
+                  a[7][o] += wo * h[7 * Channels + c];
+                }
+              }
+            }
+          }
+        }
+        for (int t = 0; t < T; ++t)
+          std::copy_n(a[t], Channels, _z.data() + (f + t) * Channels);
+      }
+      // Odd and sub-tile blocks are processed immediately, without buffering latency.
+      for (; f < num_frames; ++f)
+      {
+        float* z = _z.data() + f * Channels;
+        std::fill_n(z, Channels, 0.0f);
+        for (int k = 0; k < K; ++k)
+        {
+          const float* w = L.conv_w.data() + k * Channels * Channels;
+          const float* h = L.history.data() + (tap_base_phys(K - 1 - k) + f) * Channels;
+          for (int c = 0; c < Channels; ++c)
+            for (int o = 0; o < Channels; ++o)
+              z[o] += w[c * Channels + o] * h[c];
+        }
+      }
+      for (int frame = 0; frame < num_frames; ++frame)
+      {
+        float* z = _z.data() + frame * Channels;
+        float* sum = _head_sum.data() + frame * Channels;
+        float* lin = _layer_in.data() + frame * Channels;
+        for (int o = 0; o < Channels; ++o)
+        {
+          const float value = z[o] + L.conv_b[o] + L.mixin_w[o] * cond[frame];
+          z[o] = value < 0 ? value * kLeakySlope : value;
+          sum[o] += z[o];
+          lin[o] += L.l1x1_b[o];
+        }
+        for (int c = 0; c < Channels; ++c)
+          for (int o = 0; o < Channels; ++o)
+            lin[o] += L.l1x1_w[c * Channels + o] * z[c];
+      }
     }
+    else
+  #endif
+    {
+      // Use Eigen's tuned 8x8 × 8xN GEMM for the whole block at once. Unlike a
+      // small-tile version, this hits Eigen's actual GEMM kernel (tuned for
+      // inner dimensions of ~64) rather than its tiny-matrix fallback path.
+      //
+      // Compile-time improvements over the generic WaveNet path:
+      //   - Channels and Bottleneck are template constants (no dynamic shape).
+      //   - Per-layer buffers are pre-sized at SetMaxBufferSize; nothing resizes
+      //     during process().
+      //   - No FiLM / gating / head1x1 / grouped-conv branches.
+      //   - No virtual dispatch / conditional on optional layer features.
+      //   - All conv + post-conv ops operate on the full block — even the
+      //     mixin, bias, activation, and 1x1 residual are Eigen block ops so
+      //     they vectorize the same way the GEMMs do.
+      using MatCC = Eigen::Matrix<float, Channels, Channels>;
+      using MatCDyn = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
+      using VecC = Eigen::Matrix<float, Channels, 1>;
+      using RowDyn = Eigen::Matrix<float, 1, Eigen::Dynamic>;
 
-    // Post-conv: bias, mixin, LeakyReLU, head_sum, 1x1 residual — all block ops.
-    ztile.colwise() += conv_b_vec;
-    ztile.noalias() += mixin_vec * cond_row; // rank-1 outer product
-    ztile = (ztile.array() < 0.0f).select(ztile.array() * kLeakySlope, ztile.array());
-    hsum_block += ztile;
-    lin_block.noalias() += l1x1_mat * ztile; // 8x8 × 8xN GEMM
-    lin_block.colwise() += l1x1_b_vec;
+      Eigen::Map<const VecC> conv_b_vec(L.conv_b.data());
+      Eigen::Map<const VecC> mixin_vec(L.mixin_w.data());
+      Eigen::Map<const MatCC> l1x1_mat(L.l1x1_w.data());
+      Eigen::Map<const VecC> l1x1_b_vec(L.l1x1_b.data());
+      Eigen::Map<const RowDyn> cond_row(cond, 1, num_frames);
+
+      Eigen::Map<MatCDyn> ztile(_z.data(), Channels, num_frames);
+      Eigen::Map<MatCDyn> hsum_block(_head_sum.data(), Channels, num_frames);
+      Eigen::Map<MatCDyn> lin_block(_layer_in.data(), Channels, num_frames);
+
+      ztile.setZero();
+
+      // Conv: one 8x8 × 8xN GEMM per tap.
+      for (int k = 0; k < K; k++)
+      {
+        const int tap_base = tap_base_phys(K - 1 - k);
+        Eigen::Map<const MatCC> W(&L.conv_w[static_cast<size_t>(k) * Channels * Channels]);
+        Eigen::Map<const MatCDyn> input_block(
+          &L.history[static_cast<size_t>(tap_base) * Channels], Channels, num_frames);
+        ztile.noalias() += W * input_block;
+      }
+
+      // Post-conv: bias, mixin, LeakyReLU, head_sum, 1x1 residual — all block ops.
+      ztile.colwise() += conv_b_vec;
+      ztile.noalias() += mixin_vec * cond_row; // rank-1 outer product
+      ztile = (ztile.array() < 0.0f).select(ztile.array() * kLeakySlope, ztile.array());
+      hsum_block += ztile;
+      lin_block.noalias() += l1x1_mat * ztile; // 8x8 × 8xN GEMM
+      lin_block.colwise() += l1x1_b_vec;
+    }
   }
 }
 

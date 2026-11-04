@@ -1,4 +1,5 @@
 #include "hyperwavenet.h"
+#include "a2_fast.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -19,6 +20,79 @@ std::vector<float> nominal_from_specs(const std::vector<nam::ParamSpec>& specs)
     nominal.push_back(spec.defaultValue);
   return nominal;
 }
+
+#if defined(NAM_ENABLE_A2_FAST)
+// Composition avoids allocating an unused generic WaveNet alongside the fast model.
+// Controls and audio processing have the same externally serialized contract as HyperWaveNet.
+class FastHyperWaveNet final : public nam::DSP, public nam::IParametricControl
+{
+public:
+  FastHyperWaveNet(std::unique_ptr<nam::DSP> audio, std::vector<nam::ParamSpec> specs, const nam::HypernetSpec& spec,
+                   std::vector<float> base, std::span<const float> state, double rate)
+  : DSP(1, 1, rate)
+  , _audio(std::move(audio))
+  , _specs(std::move(specs))
+  , _params(nominal_from_specs(_specs))
+  , _base(std::move(base))
+  , _conditioned(_base)
+  , _hypernet(spec, _specs, state)
+  {
+    _weights = dynamic_cast<nam::wavenet::a2_fast::MutableWeights*>(_audio.get());
+    if (!_weights)
+      throw std::logic_error("FastHyperWaveNet requires mutable audio weights");
+    if (_specs.empty())
+      throw std::invalid_argument("HyperWaveNet: no controls");
+    _hypernet.ValidateParams(_params);
+    _audio->SetPrewarmOnReset(false);
+  }
+
+  void SetParams(std::span<const float> values) override
+  {
+    nam::DebugParamApiGuard guard(_debug_param_api_active);
+    _hypernet.ValidateParams(values);
+    if (!std::equal(values.begin(), values.end(), _params.begin()))
+    {
+      std::copy(values.begin(), values.end(), _params.begin());
+      _dirty = true;
+    }
+  }
+  std::span<const float> GetParams() const override
+  {
+    nam::DebugParamApiGuard guard(_debug_param_api_active);
+    return _params;
+  }
+  int ParamDim() const override { return static_cast<int>(_params.size()); }
+  const std::vector<nam::ParamSpec>& GetParamSpecs() const override { return _specs; }
+  int GetPrewarmSamples() override { return _audio->GetPrewarmSamples(); }
+  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int frames) override
+  {
+    nam::DebugParamApiGuard guard(_debug_param_api_active);
+    if (_dirty)
+    {
+      _hypernet.ApplyConditioning(_base, _params, _conditioned);
+      _weights->SetWeights(_conditioned);
+      _dirty = false;
+    }
+    _audio->process(input, output, frames);
+  }
+
+protected:
+  void SetMaxBufferSize(int size) override
+  {
+    DSP::SetMaxBufferSize(size);
+    _audio->Reset(mExternalSampleRate, size);
+  }
+
+private:
+  std::unique_ptr<nam::DSP> _audio;
+  nam::wavenet::a2_fast::MutableWeights* _weights;
+  std::vector<nam::ParamSpec> _specs;
+  std::vector<float> _params, _base, _conditioned;
+  nam::Hypernetwork _hypernet;
+  bool _dirty = true;
+  mutable std::atomic_flag _debug_param_api_active = ATOMIC_FLAG_INIT;
+};
+#endif
 
 void reject_packed_layers(const nlohmann::json& config)
 {
@@ -244,6 +318,15 @@ std::unique_ptr<DSP> HyperWaveNetConfig::create(std::vector<float> weights, cons
   std::vector<float> base_weights(weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(base_len));
   std::vector<float> hypernet_state(weights.begin() + static_cast<std::ptrdiff_t>(base_len), weights.end());
 
+#if defined(NAM_ENABLE_A2_FAST)
+  if (fast_audio_config)
+  {
+    auto audio = fast_audio_config->create(base_weights, sampleRate);
+    return std::make_unique<FastHyperWaveNet>(
+      std::move(audio), std::move(params), hypernet, std::move(base_weights), hypernet_state, sampleRate);
+  }
+#endif
+
   return std::make_unique<HyperWaveNet>(inner.in_channels, inner.layer_array_params, inner.head_scale, inner.with_head,
                                         std::move(inner.head_params), std::move(inner.condition_dsp), std::move(params),
                                         std::move(hypernet), std::move(base_weights), hypernet_state, sampleRate);
@@ -265,6 +348,11 @@ std::unique_ptr<ModelConfig> create_hyperwavenet_config(const nlohmann::json& co
   hyperwavenet_config->inner = parse_config_json(config, sampleRate);
   hyperwavenet_config->params = nam::parse_param_specs(config, "HyperWaveNet");
   hyperwavenet_config->hypernet = parse_hypernet(config);
+#if defined(NAM_ENABLE_A2_FAST)
+  int channels = 0;
+  if (a2_fast::is_a2_shape(config, &channels))
+    hyperwavenet_config->fast_audio_config = a2_fast::create_a2_fast_config(config, sampleRate);
+#endif
   return hyperwavenet_config;
 }
 

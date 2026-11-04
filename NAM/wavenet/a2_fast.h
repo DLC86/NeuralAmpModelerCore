@@ -16,6 +16,7 @@
 
   #include <array>
   #include <memory>
+  #include <span>
 
   #include "../model_config.h"
   #include "json.hpp"
@@ -26,6 +27,14 @@ namespace wavenet
 {
 namespace a2_fast
 {
+
+/// Weight updates preserve the convolution history and never resize storage.
+class MutableWeights
+{
+public:
+  virtual ~MutableWeights() = default;
+  virtual void SetWeights(std::span<const float> weights) = 0;
+};
 
 /// \brief Number of layers in an A2 layer array.
 constexpr int kNumLayers = 23;
