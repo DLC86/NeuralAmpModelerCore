@@ -1,7 +1,7 @@
 #include "hyperwavenet.h"
 #include "../kernel_weight_smoothing.h"
 #include "a2_fast.h"
-#include "../kernel_weight_smoothing.h"
+#include "film_a2.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -31,7 +31,7 @@ class FastHyperWaveNet final : public nam::DSP, public nam::IParametricControl,
 {
 public:
   FastHyperWaveNet(std::unique_ptr<nam::DSP> audio, std::vector<nam::ParamSpec> specs, const nam::HypernetSpec& spec,
-                   std::vector<float> base, std::span<const float> state, double rate)
+                   std::vector<float> base, std::span<const float> state, double rate, int filmChannels=0)
   : DSP(1, 1, rate)
   , _audio(std::move(audio))
   , _specs(std::move(specs))
@@ -39,6 +39,9 @@ public:
   , _base(std::move(base))
   , _conditioned(_base)
   , _hypernet(spec, _specs, state)
+  , _filmChannels(filmChannels)
+  , _filmBase(static_cast<size_t>(2*nam::wavenet::a2_fast::kNumLayers*filmChannels),0.f)
+  , _filmCoefficients(_filmBase)
   {
     _weights = dynamic_cast<nam::wavenet::a2_fast::MutableWeights*>(_audio.get());
     if (!_weights)
@@ -81,6 +84,8 @@ public:
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int frames) override
   {
     nam::DebugParamApiGuard guard(_debug_param_api_active);
+    if (frames <= 0) return;
+    if (frames > GetMaxBufferSize()) SetMaxBufferSize(frames);
     if (_dirty)
     {
       if (HasActiveWeightSmoothing()) {
@@ -89,7 +94,12 @@ public:
         for (size_t i = 0; i < _current.size(); ++i)
           _current[i] = _start[i] + a * (_conditioned[i] - _start[i]);
       }
-      _hypernet.ApplyConditioning(_base, _params, _conditioned);
+      if (_filmChannels) {
+        _hypernet.ApplyConditioning(_filmBase, _params, _filmCoefficients);
+        nam::wavenet::FoldFilmA2Weights(_base,_filmCoefficients,_filmChannels,_conditioned);
+      } else {
+        _hypernet.ApplyConditioning(_base, _params, _conditioned);
+      }
       if (!_has_applied || _smooth_frames == 0) {
         _weights->SetWeights(_conditioned);
         _current = _conditioned;
@@ -143,11 +153,33 @@ private:
   std::vector<float> _current = _base, _start = _base;
   std::vector<float> _kernel_alphas;
   nam::Hypernetwork _hypernet;
+  int _filmChannels=0;
+  std::vector<float> _filmBase,_filmCoefficients;
   int _smooth_frames = 0, _smooth_position = 0;
   bool _has_applied = false;
   bool _dirty = true;
   mutable std::atomic_flag _debug_param_api_active = ATOMIC_FLAG_INIT;
 };
+
+struct FilmA2Config final : public nam::ModelConfig {
+  nam::wavenet::FilmA2Spec film;
+  std::unique_ptr<nam::ModelConfig> audioConfig;
+  std::unique_ptr<nam::DSP> create(std::vector<float> weights,double sampleRate) override {
+    nam::wavenet::ValidateFilmA2Weights(film,weights);
+    std::vector<float> base(weights.begin(),weights.begin()+static_cast<std::ptrdiff_t>(film.baseCount));
+    auto audio=audioConfig->create(base,sampleRate);
+    return std::make_unique<FastHyperWaveNet>(std::move(audio),std::move(film.params),
+      film.conditioner,std::move(base),std::span<const float>(weights).subspan(film.baseCount),
+      sampleRate,film.channels);
+  }
+};
+
+std::unique_ptr<nam::ModelConfig> create_film_a2_config(const nlohmann::json& config,double sampleRate) {
+  auto model=std::make_unique<FilmA2Config>();
+  model->film=nam::wavenet::ReadFilmA2Spec(config);
+  model->audioConfig=nam::wavenet::a2_fast::create_a2_fast_config(config,sampleRate);
+  return model;
+}
 #endif
 
 void reject_packed_layers(const nlohmann::json& config)
@@ -569,4 +601,8 @@ namespace
 {
 static nam::ConfigParserHelper _register_HyperWaveNet("HyperWaveNet", nam::wavenet::create_hyperwavenet_config);
 static nam::ParametricArchitectureHelper _register_parametric_HyperWaveNet("HyperWaveNet");
+#if defined(NAM_ENABLE_A2_FAST)
+static nam::ConfigParserHelper _register_FiLMA2("FiLMA2", create_film_a2_config);
+static nam::ParametricArchitectureHelper _register_parametric_FiLMA2("FiLMA2");
+#endif
 } // namespace

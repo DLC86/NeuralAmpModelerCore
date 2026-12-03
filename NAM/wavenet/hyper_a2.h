@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 #include "a2_fast.h"
+#include "film_a2.h"
 #include "../parametric_control.h"
 
 namespace nam::wavenet
@@ -32,6 +33,9 @@ inline nlohmann::json SelectHyperA2Branch(const nlohmann::json& model, bool lite
     throw std::runtime_error("HyperA2: expected Lite and Full submodels and a flat weights array.");
   }
   nam::parse_param_specs(config, "HyperA2");
+  const auto branchType=branches.at(0).at("architecture").get<std::string>();
+  if(branchType!="HyperWaveNet" && branchType!="FiLMA2")
+    throw std::runtime_error("Unsupported parametric A2 branch architecture");
   size_t cursor = 0;
   for (size_t index = 0; index < 2; ++index)
   {
@@ -40,7 +44,7 @@ inline nlohmann::json SelectHyperA2Branch(const nlohmann::json& model, bool lite
     int channels = 0;
     const size_t count = ReadHyperA2Count(branch, "weight_count");
     const size_t baseCount = ReadHyperA2Count(branch, "base_weight_count");
-    if (branch.at("name") != (index == 0 ? "lite" : "full") || branch.at("architecture") != "HyperWaveNet"
+    if (branch.at("name") != (index == 0 ? "lite" : "full") || branch.at("architecture") != branchType
         || branch.at("max_value") != (index == 0 ? 0.5 : 1.0) || branchConfig.at("params") != config.at("params")
         || !nam::wavenet::a2_fast::is_a2_shape(branchConfig, &channels) || channels != (index == 0 ? 3 : 8)
         || baseCount != (index == 0 ? 1871u : 12146u) || count <= baseCount
@@ -48,6 +52,12 @@ inline nlohmann::json SelectHyperA2Branch(const nlohmann::json& model, bool lite
         || count > weights.size() - cursor)
     {
       throw std::runtime_error("HyperA2: inconsistent submodel topology, controls or weight layout.");
+    }
+    if(branchType=="FiLMA2") {
+      const auto spec=ReadFilmA2Spec(branchConfig);
+      if(branchConfig.at("film").at("conditioning")!=config.at("conditioning") ||
+          count!=spec.baseCount+spec.stateCount)
+        throw std::runtime_error("FiLMA2: inconsistent conditioner layout");
     }
     cursor += count;
   }
@@ -59,7 +69,7 @@ inline nlohmann::json SelectHyperA2Branch(const nlohmann::json& model, bool lite
   const size_t offset = ReadHyperA2Count(selected, "weight_offset");
   const size_t count = ReadHyperA2Count(selected, "weight_count");
   nlohmann::json child = model;
-  child["architecture"] = "HyperWaveNet";
+  child["architecture"] = selected.at("architecture");
   child["config"] = selected.at("config");
   child["weights"] = nlohmann::json::array();
   for (size_t i = offset; i < offset + count; ++i)

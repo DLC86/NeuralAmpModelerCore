@@ -5,3 +5,5 @@ Based on the frame tiling and time-lane layout of [namturbo](https://github.com/
 The optional RampView kernel computes W*x + alpha*(deltaW*x) per frame, skipping zero matrix deltas. It requires the caller's preallocated delta weights and alpha buffer. Only hosts that install and call the fast smoothing integration use it.
 
 The existing NeuralAudio smoothing patches have been integrated into the pinned core so all hosts can use the same path. Source: DLC86/NeuralAudio patches/core-hyperwavenet-single-weight-smoothing.patch, apply-direct-kernel-smoothing.py and apply-neuralaudio-fast-smoothing.py. All exact replacement anchors were checked before committing. No build was run.
+
+FiLMA2 Linear and Neural use the trainer's serialized conditioner (no hidden layer or 16-unit ReLU trunk respectively). At each control commit its scale/shift coefficients are folded into the original base A2 weights in memory; no model conversion or extra DSP instance. The affine fold preserves the per-sample delta ramp, and steady-state uses the same SIMD A2 layer kernel as static models. Stock baking is a separate offline helper. All new code remains uncompiled.
