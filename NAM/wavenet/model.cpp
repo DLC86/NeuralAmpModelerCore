@@ -203,6 +203,13 @@ void nam::wavenet::detail::Layer::Process(const Eigen::MatrixXf& input, const Ei
   this->_z.leftCols(num_frames).noalias() =
     _conv.GetOutput().leftCols(num_frames) + _input_mixin.GetOutput().leftCols(num_frames);
 
+  if (_knobFilm)
+  {
+    auto z = _z.leftCols(num_frames).array();
+    z.colwise() *= _knobFilm->scale.array();
+    z.colwise() += _knobFilm->shift.array();
+  }
+
   if (this->_activation_pre_film)
   {
     this->_activation_pre_film->Process_(this->_z, condition, num_frames);
