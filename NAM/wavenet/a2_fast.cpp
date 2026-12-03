@@ -620,7 +620,13 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   const a2_simd::LayerView simdView{windows, L.conv_w->data(), L.conv_b->data(),
     L.mixin_w->data(), L.l1x1_w->data(), L.l1x1_b->data(), cond,
     _layer_in.data(), _head_sum.data(), K, num_frames};
+  // Preserve the host's explicit large-block phase/OpenMP experiment.
+#if defined(_OPENMP)
+  if (!(Channels == 8 && NAM_A2FrameOMPEnabled(num_frames)) &&
+      a2_simd::Process<Channels>(simdView)) return;
+#else
   if (a2_simd::Process<Channels>(simdView)) return;
+#endif
 
   // Two conv strategies, dispatched at compile time on Channels:
   //
