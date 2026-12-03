@@ -3,6 +3,8 @@
 #include "params.h"
 
 #include <memory>
+#include <optional>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +21,12 @@ namespace wavenet
 {
 namespace detail
 {
+
+struct KnobFilm
+{
+  Eigen::MatrixXf scaleWeights, shiftWeights;
+  Eigen::VectorXf bias, scale, shift;
+};
 
 /// \brief A single WaveNet layer block
 ///
@@ -218,6 +226,31 @@ public:
 
   /// \brief Access Conv1D for Reset() propagation (needed for LayerArray)
   /// \return Reference to the internal Conv1D object
+
+  // Faverooo PNAM v1: affine modulation of the summed preactivation.
+  // Allocations happen at load time; changing controls never rewrites kernels.
+  void SetKnobFilm(KnobFilm film, Eigen::Index controls)
+  {
+    const auto channels = _conv.get_out_channels();
+    if (film.scaleWeights.rows() != channels || film.shiftWeights.rows() != channels ||
+        film.bias.size() != channels || film.scaleWeights.cols() != controls ||
+        film.shiftWeights.cols() != controls || !film.scaleWeights.allFinite() ||
+        !film.shiftWeights.allFinite() || !film.bias.allFinite())
+      throw std::invalid_argument("Invalid knob FiLM coefficients");
+    film.scale.resize(channels);
+    film.shift.resize(channels);
+    _knobFilm = std::move(film);
+  }
+  void SetKnobFilmValues(const Eigen::VectorXf& values)
+  {
+    if (!_knobFilm) return;
+    auto& film = *_knobFilm;
+    film.scale.noalias() = film.scaleWeights * values;
+    film.scale.array() += 1.0f;
+    film.shift.noalias() = film.shiftWeights * values;
+    film.shift += film.bias;
+  }
+
   Conv1D& get_conv() { return _conv; }
 
   /// \brief Access Conv1D (const version)
@@ -235,6 +268,7 @@ private:
   std::unique_ptr<Conv1x1> _head1x1;
   // The internal state
   Eigen::MatrixXf _z;
+  std::optional<KnobFilm> _knobFilm;
   // Output to next layer (residual connection: input + layer1x1 output, or just input if layer1x1 inactive)
   Eigen::MatrixXf _output_next_layer;
   // Output to head (skip connection: activated conv output)
@@ -275,6 +309,7 @@ private:
 class LayerArray
 {
 public:
+  std::vector<Layer>& KnobFilmLayers() { return _layers; }
   /// \brief Constructor with LayerArrayParams
   /// \param params Parameters for constructing the layer array
   LayerArray(const LayerArrayParams& params);

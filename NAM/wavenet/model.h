@@ -70,6 +70,23 @@ public:
 
   int GetPrewarmSamples() override { return mPrewarmSamples; };
 
+  void ConfigureKnobFilm(std::vector<detail::KnobFilm> films, Eigen::Index controls)
+  {
+    size_t count = 0;
+    for (auto& array : _layer_arrays) count += array.KnobFilmLayers().size();
+    if (count != films.size() || controls <= 0)
+      throw std::invalid_argument("Invalid knob FiLM layer/control count");
+    size_t i = 0;
+    for (auto& array : _layer_arrays)
+      for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilm(std::move(films[i++]), controls);
+  }
+  void SetKnobFilmValues(const Eigen::VectorXf& values)
+  {
+    for (auto& array : _layer_arrays)
+      for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilmValues(values);
+  }
+
+
 protected:
   // Element-wise arrays:
   Eigen::MatrixXf _condition_input;
