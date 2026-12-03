@@ -112,3 +112,10 @@ endif()
 # Don't let this break my build on debug:
 set_source_files_properties(../NAM/dsp.cpp PROPERTIES COMPILE_FLAGS "-Wno-error")
 set_source_files_properties(../NAM/conv1d.cpp PROPERTIES COMPILE_FLAGS "-Wno-error")
+
+# Opt-in experiment targets: neither compiles nor runs until explicitly requested.
+if(NAM_ENABLE_A2_FAST)
+  add_executable(test_a2_simd_layer EXCLUDE_FROM_ALL test/test_a2_simd_layer.cpp)
+  add_executable(test_film_a2 EXCLUDE_FROM_ALL test/test_film_a2.cpp ${NAM_SOURCES})
+  add_executable(test_film_a2_fold EXCLUDE_FROM_ALL test/test_film_a2_fold.cpp)
+endif()
