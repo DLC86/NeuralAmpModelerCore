@@ -19,6 +19,7 @@
   #endif
 
   #include "a2_fast.h"
+  #include "a2_simd.h"
 
   #include <algorithm>
   #include <array>
@@ -445,6 +446,15 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   const int base = L.write_pos - num_frames;
   auto tap_base_phys = [&](int taps_back) { return base - taps_back * D; };
   #endif
+
+  // SIMD path keeps the exact same history and weight storage. No model rebuild.
+  const float* windows[K];
+  for (int k = 0; k < K; ++k)
+    windows[k] = L.history.data() + static_cast<size_t>(tap_base_phys(K - 1 - k)) * Channels;
+  const a2_simd::LayerView simdView{windows, L.conv_w.data(), L.conv_b.data(),
+    L.mixin_w.data(), L.l1x1_w.data(), L.l1x1_b.data(), cond,
+    _layer_in.data(), _head_sum.data(), K, num_frames};
+  if (a2_simd::Process<Channels>(simdView)) return;
 
   // Two conv strategies, dispatched at compile time on Channels:
   //
