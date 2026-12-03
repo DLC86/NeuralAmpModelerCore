@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include "dsp.h"
+#include "kernel_weight_smoothing.h"
 #define tanh_impl_ std::tanh
 // #define tanh_impl_ fast_tanh_
 
@@ -336,6 +337,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
     this->_channels = in_channels;
     this->_depthwise_weight.resize(in_channels);
     this->_depthwise_weight.setZero();
+    this->_ramp_depthwise_weight.setZero(in_channels);
     // Clear the matrix weight (not used)
     this->_weight.resize(0, 0);
   }
@@ -344,6 +346,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
     // Non-depthwise: store full weight matrix (block-diagonal for grouped convolutions)
     this->_weight.resize(out_channels, in_channels);
     this->_weight.setZero();
+    this->_ramp_weight.setZero(out_channels, in_channels);
     this->_channels = 0;
   }
 
@@ -351,6 +354,7 @@ nam::Conv1x1::Conv1x1(const int in_channels, const int out_channels, const bool 
   {
     this->_bias.resize(out_channels);
     this->_bias.setZero();
+    this->_ramp_bias.setZero(out_channels);
   }
 }
 
@@ -362,12 +366,20 @@ void nam::Conv1x1::SetMaxBufferSize(const int maxBufferSize)
 
 void nam::Conv1x1::set_weights_(std::vector<float>::iterator& weights)
 {
+  const bool capture = kernel_weight_smoothing::capture_target;
+  _ramp_weight_changed = false;
+  _ramp_bias_changed = false;
   if (this->_is_depthwise)
   {
     // Depthwise convolution: one weight per channel
     for (int c = 0; c < this->_channels; c++)
     {
-      this->_depthwise_weight(c) = *(weights++);
+      const float v = *(weights++);
+      if (capture) {
+        const float d = v - this->_depthwise_weight(c);
+        this->_ramp_depthwise_weight(c) = d;
+        _ramp_weight_changed |= (d != 0.f);
+      } else this->_depthwise_weight(c) = v;
     }
   }
   else if (this->_weight.size() > 0)
@@ -387,14 +399,27 @@ void nam::Conv1x1::set_weights_(std::vector<float>::iterator& weights)
       {
         for (auto j = 0; j < in_per_group; j++)
         {
-          this->_weight(g * out_per_group + i, g * in_per_group + j) = *(weights++);
+          const auto row = g * out_per_group + i;
+          const auto col = g * in_per_group + j;
+          const float v = *(weights++);
+          if (capture) {
+            const float d = v - this->_weight(row, col);
+            this->_ramp_weight(row, col) = d;
+            _ramp_weight_changed |= (d != 0.f);
+          } else this->_weight(row, col) = v;
         }
       }
     }
   }
   if (this->_do_bias)
-    for (int i = 0; i < this->_bias.size(); i++)
-      this->_bias(i) = *(weights++);
+    for (int i = 0; i < this->_bias.size(); i++) {
+      const float v = *(weights++);
+      if (capture) {
+        const float d = v - this->_bias(i);
+        this->_ramp_bias(i) = d;
+        _ramp_bias_changed |= (d != 0.f);
+      } else this->_bias(i) = v;
+    }
 }
 
 long nam::Conv1x1::get_out_channels() const
@@ -832,5 +857,23 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
 #else
     _output.leftCols(num_frames).colwise() += this->_bias;
 #endif
+  }
+  // Existing fast/fused base convolution stays intact. Add only the delta.
+  const float* alpha = kernel_weight_smoothing::block_alphas;
+  if (alpha && (_ramp_weight_changed || _ramp_bias_changed))
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    const int in_ch = static_cast<int>(get_in_channels());
+    for (int f = 0; f < num_frames; ++f)
+      for (int o = 0; o < out_ch; ++o)
+      {
+        float d = _ramp_bias_changed ? _ramp_bias(o) : 0.f;
+        if (_ramp_weight_changed) {
+          if (_is_depthwise) d += _ramp_depthwise_weight(o) * input(o, f);
+          else for (int i = 0; i < in_ch; ++i)
+            d += _ramp_weight(o, i) * input(i, f);
+        }
+        _output(o, f) += alpha[f] * d;
+      }
   }
 }

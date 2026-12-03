@@ -1,4 +1,5 @@
 #include "conv1d.h"
+#include "kernel_weight_smoothing.h"
 #include "compiler.h"
 #include <cstring>
 #include <stdexcept>
@@ -9,6 +10,9 @@ namespace nam
 
 void Conv1D::set_weights_(std::vector<float>::iterator& weights)
 {
+  const bool capture = kernel_weight_smoothing::capture_target;
+  _ramp_weight_changed = false;
+  _ramp_bias_changed = false;
   if (this->_is_depthwise)
   {
     // Depthwise convolution: one weight per channel per kernel tap
@@ -19,7 +23,12 @@ void Conv1D::set_weights_(std::vector<float>::iterator& weights)
     {
       for (size_t k = 0; k < kernel_size; k++)
       {
-        this->_depthwise_weight[k](c) = *(weights++);
+        const float v = *(weights++);
+        if (capture) {
+          const float d = v - this->_depthwise_weight[k](c);
+          this->_ramp_depthwise_weight[k](c) = d;
+          _ramp_weight_changed |= (d != 0.f);
+        } else this->_depthwise_weight[k](c) = v;
       }
     }
   }
@@ -43,14 +52,27 @@ void Conv1D::set_weights_(std::vector<float>::iterator& weights)
         {
           for (size_t k = 0; k < this->_weight.size(); k++)
           {
-            this->_weight[k](g * out_per_group + i, g * in_per_group + j) = *(weights++);
+            const auto row = g * out_per_group + i;
+            const auto col = g * in_per_group + j;
+            const float v = *(weights++);
+            if (capture) {
+              const float d = v - this->_weight[k](row, col);
+              this->_ramp_weight[k](row, col) = d;
+              _ramp_weight_changed |= (d != 0.f);
+            } else this->_weight[k](row, col) = v;
           }
         }
       }
     }
   }
-  for (long i = 0; i < this->_bias.size(); i++)
-    this->_bias(i) = *(weights++);
+  for (long i = 0; i < this->_bias.size(); i++) {
+    const float v = *(weights++);
+    if (capture) {
+      const float d = v - this->_bias(i);
+      this->_ramp_bias(i) = d;
+      _ramp_bias_changed |= (d != 0.f);
+    } else this->_bias(i) = v;
+  }
 }
 
 void Conv1D::set_size_(const int in_channels, const int out_channels, const int kernel_size, const bool do_bias,
@@ -81,10 +103,12 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
     // Depthwise: store one weight vector per kernel tap
     this->_channels = in_channels;
     this->_depthwise_weight.resize(kernel_size);
+    this->_ramp_depthwise_weight.resize(kernel_size);
     for (int i = 0; i < kernel_size; i++)
     {
       this->_depthwise_weight[i].resize(in_channels);
       this->_depthwise_weight[i].setZero();
+      this->_ramp_depthwise_weight[i].setZero(in_channels);
     }
     this->_weight.clear(); // Not used for depthwise
   }
@@ -92,11 +116,13 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   {
     // Non-depthwise: store full weight matrices (block-diagonal for grouped convolutions)
     this->_weight.resize(kernel_size);
+    this->_ramp_weight.resize(kernel_size);
     for (int i = 0; i < kernel_size; i++)
     {
       this->_weight[i].resize(out_channels,
                               in_channels); // y = Ax, input array (C,L)
       this->_weight[i].setZero();
+      this->_ramp_weight[i].setZero(out_channels, in_channels);
     }
     this->_depthwise_weight.clear(); // Not used for non-depthwise
     this->_channels = 0;
@@ -106,6 +132,7 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   {
     this->_bias.resize(out_channels);
     this->_bias.setZero();
+    this->_ramp_bias.setZero(out_channels);
   }
   else
     this->_bias.resize(0);
@@ -751,6 +778,37 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 #else
     _output.leftCols(num_frames).colwise() += this->_bias;
 #endif
+  }
+
+  // Evaluate a second *convolution delta* only for conditioned kernels;
+  // unconditioned dilated kernels still use the original optimized path.
+  const float* alpha = kernel_weight_smoothing::block_alphas;
+  if (alpha && _ramp_weight_changed)
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    const int in_ch = static_cast<int>(get_in_channels());
+    const int taps = static_cast<int>(get_kernel_size());
+    for (int k = 0; k < taps; ++k)
+    {
+      const long lookback = this->_dilation * (taps - 1 - k);
+      const auto history = _input_buffer.Read(num_frames, lookback);
+      for (int f = 0; f < num_frames; ++f)
+        for (int o = 0; o < out_ch; ++o)
+        {
+          float d = 0.f;
+          if (_is_depthwise) d = _ramp_depthwise_weight[k](o) * history(o, f);
+          else for (int i = 0; i < in_ch; ++i)
+            d += _ramp_weight[k](o, i) * history(i, f);
+          _output(o, f) += alpha[f] * d;
+        }
+    }
+  }
+  if (alpha && _ramp_bias_changed)
+  {
+    const int out_ch = static_cast<int>(get_out_channels());
+    for (int f = 0; f < num_frames; ++f)
+      for (int o = 0; o < out_ch; ++o)
+        _output(o, f) += alpha[f] * _ramp_bias(o);
   }
 
   // Advance ring buffer write pointer after processing

@@ -109,6 +109,7 @@ private:
   std::vector<detail::LayerArray> _layer_arrays;
 
   float _head_scale;
+  float _ramp_head_scale_delta = 0.f;
 
   std::unique_ptr<detail::Head> _post_stack_head;
   /// Scratch (in_channels × maxBufferSize) for scaled head input when ``_post_stack_head`` is used

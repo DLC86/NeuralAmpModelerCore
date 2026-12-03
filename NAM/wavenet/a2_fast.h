@@ -34,6 +34,8 @@ class MutableWeights
 public:
   virtual ~MutableWeights() = default;
   virtual void SetWeights(std::span<const float> weights) = 0;
+  virtual void SetWeightRamp(std::span<const float> start, std::span<const float> target) = 0;
+  virtual void SetBlockAlphas(const float* alphas) noexcept = 0;
 };
 
 /// \brief Number of layers in an A2 layer array.

@@ -11,6 +11,7 @@
 #include "../registry.h"
 #include "slimmable.h"
 #include "model.h"
+#include "../kernel_weight_smoothing.h"
 
 #if defined(NAM_ENABLE_A2_FAST)
   #include "a2_fast.h"
@@ -629,7 +630,10 @@ void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
     this->_layer_arrays[i].set_weights_(it);
   if (this->_post_stack_head != nullptr)
     this->_post_stack_head->set_weights_(it);
-  this->_head_scale = *(it++); // TODO `LayerArray.absorb_head_scale()`
+  const float scale = *(it++);
+  if (kernel_weight_smoothing::capture_target)
+    _ramp_head_scale_delta = scale - _head_scale;
+  else { _head_scale = scale; _ramp_head_scale_delta = 0.f; }
   if (it != weights.end())
   {
     std::stringstream ss;
@@ -780,7 +784,11 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
     for (int ch = 0; ch < head_in; ch++)
     {
       for (int s = 0; s < num_frames; s++)
-        this->_scaled_head_scratch(ch, s) = this->_head_scale * final_head_outputs(ch, s);
+      {
+        const float* alphas = kernel_weight_smoothing::block_alphas;
+        const float scale = _head_scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f);
+        this->_scaled_head_scratch(ch, s) = scale * final_head_outputs(ch, s);
+      }
     }
     this->_post_stack_head->process(this->_scaled_head_scratch, num_frames);
     const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
@@ -815,7 +823,8 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
     NAM_SAMPLE* NAM_RESTRICT dst = output[0];
     for (int s = 0; s < num_frames; s++)
     {
-      dst[s] = scale * src[s];
+      const float* alphas = kernel_weight_smoothing::block_alphas;
+      dst[s] = (scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f)) * src[s];
     }
   }
   else
@@ -825,7 +834,9 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
     {
       for (int s = 0; s < num_frames; s++)
       {
-        output[ch][s] = this->_head_scale * final_head_outputs(ch, s);
+        const float* alphas = kernel_weight_smoothing::block_alphas;
+        const float scale = _head_scale + (alphas ? alphas[s] * _ramp_head_scale_delta : 0.f);
+        output[ch][s] = scale * final_head_outputs(ch, s);
       }
     }
   }

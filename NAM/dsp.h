@@ -326,12 +326,17 @@ public:
 protected:
   // Non-depthwise: full weight matrix (out_channels x in_channels)
   Eigen::MatrixXf _weight;
+  Eigen::MatrixXf _ramp_weight;
+  bool _ramp_weight_changed = false;
   // For depthwise convolution (groups == in_channels == out_channels):
   // stores one weight per channel
   Eigen::VectorXf _depthwise_weight;
+  Eigen::VectorXf _ramp_depthwise_weight;
   bool _is_depthwise = false;
   int _channels = 0; // Used for depthwise case (in_channels == out_channels)
   Eigen::VectorXf _bias;
+  Eigen::VectorXf _ramp_bias;
+  bool _ramp_bias_changed = false;
   int _num_groups;
 
 private:

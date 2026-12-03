@@ -120,12 +120,17 @@ public:
 protected:
   // conv[kernel](cout, cin) - used for non-depthwise convolutions
   std::vector<Eigen::MatrixXf> _weight;
+  std::vector<Eigen::MatrixXf> _ramp_weight;
+  bool _ramp_weight_changed = false;
   // For depthwise convolution (groups == in_channels == out_channels):
   // stores one weight per channel per kernel tap
   std::vector<Eigen::VectorXf> _depthwise_weight;
+  std::vector<Eigen::VectorXf> _ramp_depthwise_weight;
   bool _is_depthwise = false;
   int _channels = 0; // Used for depthwise case (in_channels == out_channels)
   Eigen::VectorXf _bias;
+  Eigen::VectorXf _ramp_bias;
+  bool _ramp_bias_changed = false;
   int _dilation;
   int _num_groups;
 

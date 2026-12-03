@@ -11,6 +11,7 @@
 #include "../model_config.h"
 #include "../parametric_control.h"
 #include "model.h"
+#include "../kernel_weight_smoothing.h"
 
 namespace nam
 {
@@ -19,14 +20,14 @@ namespace wavenet
 
 /// WaveNet whose weights are regenerated from the controls by a hypernetwork.
 ///
-/// This model does NOT smooth (see IParametricControl). Its controls reach the audio only by
-/// regenerating weights, and weights can only change between process() calls, so its transfer
-/// function is quantised to the block grid no matter what. Ramping does not remove that
-/// discontinuity, only relocate it -- from the host's control-commit rate up to the block
-/// rate, where it is a clearly audible tone -- while regenerating the whole weight set every
-/// block. It was implemented, measured and removed; do not add it back without measuring both
-/// the spectrum and the cost. test_hyperwavenet_applies_immediately() carries the numbers.
-class HyperWaveNet : public WaveNet, public IParametricControl
+/// By default this model does not smooth: every changed control vector regenerates
+/// and installs the complete weight set before the next process() call.
+/// The optional plugin-side weight interpolation is explicitly enabled through
+/// ConfigureWeightSmoothing(). Unlike older control-parameter ramps (which
+/// recalculated the hypernetwork every block), it runs the hypernetwork only
+/// once per destination and interpolates *weights*, with one DSP network.
+
+class HyperWaveNet : public WaveNet, public IParametricControl, public kernel_weight_smoothing::WeightSmoothingControl
 {
 public:
   // `condition_dsp` remains in the constructor signature to mirror the WaveNet base
@@ -46,12 +47,34 @@ public:
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
 
+  // Opt-in, allocation-free single-network weight interpolation. The
+  // hypernetwork runs once per SetParams; intermediate updates only load
+  // interpolated weights into the *same* WaveNet. 0 disables smoothing.
+  // Intended for model sample rate. The host must serialize this with process.
+  void ConfigureWeightSmoothing(int transition_frames, int step_frames) noexcept;
+  [[nodiscard]] bool HasActiveWeightSmoothing() const noexcept;
+  void ConfigureKernelSmoothing(int transition_frames, int curve) noexcept;
+
+protected:
+  void SetMaxBufferSize(int maxBufferSize) override;
+
 private:
   std::vector<ParamSpec> _param_specs;
   std::vector<float> _params;
   std::vector<float> _base_weights;
   std::vector<float> _conditioned;
+  std::vector<float> _smoothed_weights;
+  std::vector<float> _start_weights;
+  std::vector<float> _kernel_alphas;
+  int _kernel_curve = 0;
   nam::Hypernetwork _hypernet;
+  std::vector<NAM_SAMPLE*> _smooth_input_ptrs;
+  std::vector<NAM_SAMPLE*> _smooth_output_ptrs;
+  bool _has_applied_weights = false;
+  int _smooth_frames = 0;
+  int _smooth_step_frames = 1;
+  int _smooth_step_remaining = 0;
+  int _smooth_position = 0;
   bool _dirty = true;
   int _param_dim = 0;
   mutable std::atomic_flag _debug_param_api_active = ATOMIC_FLAG_INIT;

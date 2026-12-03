@@ -1,5 +1,7 @@
 #include "hyperwavenet.h"
+#include "../kernel_weight_smoothing.h"
 #include "a2_fast.h"
+#include "../kernel_weight_smoothing.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -24,7 +26,8 @@ std::vector<float> nominal_from_specs(const std::vector<nam::ParamSpec>& specs)
 #if defined(NAM_ENABLE_A2_FAST)
 // Composition avoids allocating an unused generic WaveNet alongside the fast model.
 // Controls and audio processing have the same externally serialized contract as HyperWaveNet.
-class FastHyperWaveNet final : public nam::DSP, public nam::IParametricControl
+class FastHyperWaveNet final : public nam::DSP, public nam::IParametricControl,
+                               public nam::kernel_weight_smoothing::WeightSmoothingControl
 {
 public:
   FastHyperWaveNet(std::unique_ptr<nam::DSP> audio, std::vector<nam::ParamSpec> specs, const nam::HypernetSpec& spec,
@@ -64,16 +67,61 @@ public:
   int ParamDim() const override { return static_cast<int>(_params.size()); }
   const std::vector<nam::ParamSpec>& GetParamSpecs() const override { return _specs; }
   int GetPrewarmSamples() override { return _audio->GetPrewarmSamples(); }
+  void ConfigureKernelSmoothing(int frames, int curve) noexcept override
+  {
+    (void)curve; // NeuralAudio always uses linear time interpolation.
+    if (HasActiveWeightSmoothing()) return;
+    _smooth_frames = std::max(0, frames);
+    _smooth_position = _smooth_frames;
+  }
+  bool HasActiveWeightSmoothing() const noexcept override
+  {
+    return _smooth_frames > 0 && _has_applied && _smooth_position < _smooth_frames;
+  }
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int frames) override
   {
     nam::DebugParamApiGuard guard(_debug_param_api_active);
     if (_dirty)
     {
+      if (HasActiveWeightSmoothing()) {
+        const int last = std::max(0, _smooth_position - 1);
+        const float a = static_cast<float>(last) / static_cast<float>(_smooth_frames);
+        for (size_t i = 0; i < _current.size(); ++i)
+          _current[i] = _start[i] + a * (_conditioned[i] - _start[i]);
+      }
       _hypernet.ApplyConditioning(_base, _params, _conditioned);
-      _weights->SetWeights(_conditioned);
+      if (!_has_applied || _smooth_frames == 0) {
+        _weights->SetWeights(_conditioned);
+        _current = _conditioned;
+        _has_applied = true;
+        _smooth_position = _smooth_frames;
+      } else if (_current == _conditioned) {
+        _weights->SetWeights(_conditioned);
+        _smooth_position = _smooth_frames;
+      } else {
+        _start = _current;
+        _weights->SetWeightRamp(_start, _conditioned);
+        _smooth_position = 0;
+      }
       _dirty = false;
     }
+    if (!HasActiveWeightSmoothing()) {
+      _audio->process(input, output, frames);
+      return;
+    }
+    for (int f = 0; f < frames; ++f) {
+      const int position = std::min(_smooth_frames, _smooth_position + f);
+      _kernel_alphas[static_cast<size_t>(f)] =
+        static_cast<float>(position) / static_cast<float>(_smooth_frames);
+    }
+    _weights->SetBlockAlphas(_kernel_alphas.data());
     _audio->process(input, output, frames);
+    _weights->SetBlockAlphas(nullptr);
+    _smooth_position = std::min(_smooth_frames, _smooth_position + frames);
+    if (_smooth_position == _smooth_frames) {
+      _current = _conditioned;
+      _weights->SetWeights(_conditioned);
+    }
   }
 
 protected:
@@ -81,6 +129,10 @@ protected:
   {
     DSP::SetMaxBufferSize(size);
     _audio->Reset(mExternalSampleRate, size);
+    _kernel_alphas.resize(static_cast<size_t>(size));
+    _has_applied = false;
+    _dirty = true;
+    _smooth_position = _smooth_frames;
   }
 
 private:
@@ -88,7 +140,11 @@ private:
   nam::wavenet::a2_fast::MutableWeights* _weights;
   std::vector<nam::ParamSpec> _specs;
   std::vector<float> _params, _base, _conditioned;
+  std::vector<float> _current = _base, _start = _base;
+  std::vector<float> _kernel_alphas;
   nam::Hypernetwork _hypernet;
+  int _smooth_frames = 0, _smooth_position = 0;
+  bool _has_applied = false;
   bool _dirty = true;
   mutable std::atomic_flag _debug_param_api_active = ATOMIC_FLAG_INIT;
 };
@@ -239,7 +295,11 @@ HyperWaveNet::HyperWaveNet(int in_channels, const std::vector<LayerArrayParams>&
 , _params(nominal_from_specs(_param_specs))
 , _base_weights(std::move(base_weights))
 , _conditioned(_base_weights)
+, _smoothed_weights(_base_weights)
+, _start_weights(_base_weights)
 , _hypernet(hypernet_spec, _param_specs, hypernet_state)
+, _smooth_input_ptrs(static_cast<size_t>(NumInputChannels()))
+, _smooth_output_ptrs(static_cast<size_t>(NumOutputChannels()))
 , _dirty(true)
 , _param_dim(static_cast<int>(_param_specs.size()))
 {
@@ -280,17 +340,163 @@ const std::vector<ParamSpec>& HyperWaveNet::GetParamSpecs() const
   return _param_specs;
 }
 
+void HyperWaveNet::ConfigureWeightSmoothing(const int transition_frames, const int step_frames) noexcept
+{
+  const bool was_enabled = _smooth_frames > 0;
+  _smooth_frames = std::max(0, transition_frames);
+  _smooth_step_frames = std::max(0, step_frames); // 0 means per-sample kernel interpolation
+  _smooth_step_remaining = 0;
+  if (_smooth_frames == 0)
+    _smooth_position = 0; // process() commits the pending target without interpolation.
+  else if (!was_enabled)
+    _smooth_position = _smooth_frames; // Merely enabling smoothing must not trigger a ramp.
+}
+
+bool HyperWaveNet::HasActiveWeightSmoothing() const noexcept
+{
+  return _smooth_frames > 0 && _has_applied_weights && _smooth_position < _smooth_frames;
+}
+
+void HyperWaveNet::ConfigureKernelSmoothing(const int transition_frames, const int curve) noexcept
+{
+  if (HasActiveWeightSmoothing()) return; // Preserve the current ramp.
+  _kernel_curve = std::clamp(curve, 0, 3);
+  ConfigureWeightSmoothing(transition_frames, 0);
+  _smooth_position = _smooth_frames; // Avoid a phantom ramp on duration increase.
+}
+
+void HyperWaveNet::SetMaxBufferSize(const int frames)
+{
+  WaveNet::SetMaxBufferSize(frames);
+  _kernel_alphas.resize(static_cast<size_t>(frames));
+}
+
 void HyperWaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
 {
   DebugParamApiGuard guard(_debug_param_api_active);
+  if (num_frames <= 0) return;
 
   if (_dirty)
   {
+    // Restart interrupted automation from the last audible coefficients.
+    if (_smooth_step_frames == 0 && _has_applied_weights &&
+        _smooth_position < _smooth_frames)
+    {
+      const int last = std::max(0, _smooth_position - 1);
+      const float x = static_cast<float>(last) / static_cast<float>(_smooth_frames);
+      const float a = kernel_weight_smoothing::EvaluateAlpha(x, _kernel_curve);
+      for (size_t i = 0; i < _smoothed_weights.size(); ++i)
+        _smoothed_weights[i] = _start_weights[i] + a * (_conditioned[i] - _start_weights[i]);
+    }
+    // Only ONE expensive hypernetwork evaluation for the new destination.
     _hypernet.ApplyConditioning(_base_weights, _params, _conditioned);
-    WaveNet::set_weights_(_conditioned);
+    if (!_has_applied_weights || _smooth_frames == 0)
+    {
+      // Initial model state, Reset/prewarm and Crossfade retain exact weights.
+      std::copy(_conditioned.begin(), _conditioned.end(), _smoothed_weights.begin());
+      WaveNet::set_weights_(_smoothed_weights);
+      _has_applied_weights = true;
+      _smooth_position = _smooth_frames;
+    }
+    else if (_smoothed_weights == _conditioned)
+    {
+      // Different control positions can generate identical weights. Avoid
+      // needless segmentation and preserve sample-exact unchanged audio.
+      _smooth_position = _smooth_frames;
+    }
+    else
+    {
+      // A second request during a ramp starts from the current *audible*
+      // weight vector. No second audio network or allocation is required.
+      std::copy(_smoothed_weights.begin(), _smoothed_weights.end(), _start_weights.begin());
+      _smooth_position = 0;
+      _smooth_step_remaining = 0;
+      if (_smooth_step_frames == 0)
+      {
+        WaveNet::set_weights_(_start_weights);
+        kernel_weight_smoothing::ScopedTargetCapture capture;
+        WaveNet::set_weights_(_conditioned);
+      }
+    }
     _dirty = false;
   }
-  WaveNet::process(input, output, num_frames);
+
+  if (_smooth_frames == 0)
+  {
+    // Switching from Eco to Crossfade commits any still-ramping target.
+    if (_has_applied_weights && _smoothed_weights != _conditioned)
+    {
+      std::copy(_conditioned.begin(), _conditioned.end(), _smoothed_weights.begin());
+      WaveNet::set_weights_(_smoothed_weights);
+    }
+    WaveNet::process(input, output, num_frames);
+    return;
+  }
+  if (!HasActiveWeightSmoothing())
+  {
+    WaveNet::process(input, output, num_frames);
+    return;
+  }
+
+  if (_smooth_step_frames == 0)
+  {
+    // One normal-size block; all kernel deltas receive an alpha per sample.
+    for (int i = 0; i < num_frames; ++i)
+    {
+      const int pos = std::min(_smooth_frames, _smooth_position + i);
+      const float x = static_cast<float>(pos) / static_cast<float>(_smooth_frames);
+      _kernel_alphas[static_cast<size_t>(i)] = kernel_weight_smoothing::EvaluateAlpha(x, _kernel_curve);
+    }
+    {
+      kernel_weight_smoothing::ScopedBlockAlphas scope(_kernel_alphas.data());
+      WaveNet::process(input, output, num_frames);
+    }
+    _smooth_position = std::min(_smooth_frames, _smooth_position + num_frames);
+    if (_smooth_position == _smooth_frames)
+    {
+      std::copy(_conditioned.begin(), _conditioned.end(), _smoothed_weights.begin());
+      WaveNet::set_weights_(_smoothed_weights);
+    }
+    return;
+  }
+
+  int offset = 0;
+  while (offset < num_frames && _smooth_position < _smooth_frames)
+  {
+    if (_smooth_step_remaining == 0)
+    {
+      // Keep a fixed 0.5 ms grid across host/resampler blocks, so short
+      // buffers do not force an expensive coefficient reload every call.
+      const float position = static_cast<float>(_smooth_position) / static_cast<float>(_smooth_frames);
+      const float alpha = position * position * (3.0f - 2.0f * position);
+      for (size_t i = 0; i < _smoothed_weights.size(); ++i)
+        _smoothed_weights[i] = _start_weights[i] + alpha * (_conditioned[i] - _start_weights[i]);
+      WaveNet::set_weights_(_smoothed_weights);
+      _smooth_step_remaining = std::min(_smooth_step_frames, _smooth_frames - _smooth_position);
+    }
+    const int step = std::min(num_frames - offset, _smooth_step_remaining);
+    for (size_t ch = 0; ch < _smooth_input_ptrs.size(); ++ch)
+      _smooth_input_ptrs[ch] = input[ch] + offset;
+    for (size_t ch = 0; ch < _smooth_output_ptrs.size(); ++ch)
+      _smooth_output_ptrs[ch] = output[ch] + offset;
+    WaveNet::process(_smooth_input_ptrs.data(), _smooth_output_ptrs.data(), step);
+    offset += step;
+    _smooth_position += step;
+    _smooth_step_remaining -= step;
+    if (_smooth_position == _smooth_frames)
+    {
+      std::copy(_conditioned.begin(), _conditioned.end(), _smoothed_weights.begin());
+      WaveNet::set_weights_(_smoothed_weights);
+    }
+  }
+  if (offset < num_frames)
+  {
+    for (size_t ch = 0; ch < _smooth_input_ptrs.size(); ++ch)
+      _smooth_input_ptrs[ch] = input[ch] + offset;
+    for (size_t ch = 0; ch < _smooth_output_ptrs.size(); ++ch)
+      _smooth_output_ptrs[ch] = output[ch] + offset;
+    WaveNet::process(_smooth_input_ptrs.data(), _smooth_output_ptrs.data(), num_frames - offset);
+  }
 }
 
 std::unique_ptr<DSP> HyperWaveNetConfig::create(std::vector<float> weights, const double sampleRate)
