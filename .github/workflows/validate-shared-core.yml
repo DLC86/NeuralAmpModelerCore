@@ -15,7 +15,7 @@ jobs:
           submodules: recursive
       - run: |
           sed -i 's/source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES/source_group(NAM FILES/' tools/CMakeLists.txt
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build build --parallel 3 --target run_tests
           ./build/tools/run_tests
   core:
@@ -27,7 +27,7 @@ jobs:
           submodules: recursive
       - name: Build native Core tests
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build build --parallel 3 --target run_tests test_a2_simd_layer test_shared_core_time_scale
       - name: Verify A2 SIMD and time-scaled phase parity
         run: |
@@ -69,7 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Configure Eigen mirror
-        run: git config --global url.https://github.com/libeigen/eigen.git.insteadOf https://gitlab.com/libeigen/eigen.git
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
       - uses: actions/checkout@v6
         with:
           repository: ${{ matrix.repo }}
@@ -92,24 +92,24 @@ jobs:
             nam)
               sudo apt-get update -qq
               sudo apt-get install -y libgtk-3-dev libasound2-dev
-              cmake -S NeuralAmpModeler/projects/linux-vst3 -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake -S NeuralAmpModeler/projects/linux-vst3 -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
               cmake --build build-check --parallel 3
               ctest --test-dir build-check --output-on-failure
               ;;
             pnam)
               sudo apt-get update -qq
-              sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev
-              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=ON -DNAM_PARAMETRIC_BUILD_TESTS=ON
+              sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libgtk-3-dev libcurl4-openssl-dev
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=ON -DNAM_PARAMETRIC_BUILD_TESTS=ON
               cmake --build build-check --parallel 3 --target nam_model_smoke_test
               ctest --test-dir build-check --output-on-failure -R '^favero_pnam$'
               ;;
             neural)
-              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
               cmake --build build-check --parallel 3 --target pnam_test pnam_render
               ctest --test-dir build-check --output-on-failure
               ;;
             trainer)
-              cmake -S native -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake -S native -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
               cmake --build build-check --parallel 3 --target paranam_playback compare_a2_simd_parity
               ./build-check/compare_a2_simd_parity
               ;;
