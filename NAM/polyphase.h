@@ -19,6 +19,9 @@
   #endif
   #include <windows.h>
   #include <avrt.h>
+  #if defined(_MSC_VER)
+    #pragma comment(lib, "avrt.lib")
+  #endif
 #endif
 
 #if defined(__APPLE__)
