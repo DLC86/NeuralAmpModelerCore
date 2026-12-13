@@ -1,3 +1,4 @@
+#include "../compiler.h"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -1102,7 +1103,7 @@ void nam::wavenet::WaveNet::process_strided(
     const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
     assert(head_out.rows() == 1);
 
-    const float* __restrict__ src = head_out.data();
+    const float* NAM_RESTRICT src = head_out.data();
     for (int s = 0; s < num_frames; s++)
       output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)src[s];
     return;
@@ -1111,7 +1112,7 @@ void nam::wavenet::WaveNet::process_strided(
   assert(final_head_outputs.rows() == 1);
 
   const float scale = this->_head_scale;
-  const float* __restrict__ src = final_head_outputs.data();
+  const float* NAM_RESTRICT src = final_head_outputs.data();
   for (int s = 0; s < num_frames; s++)
     output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)(scale * src[s]);
 }

@@ -39,6 +39,7 @@
   #include <sstream>
   #include <stdexcept>
   #include <string>
+  #include <thread>
   #include <utility>
   #include <vector>
 
@@ -57,6 +58,25 @@ namespace
 {
 
 #if defined(_OPENMP)
+struct NAM_A2FrameOMPRuntimeConfig
+{
+  std::atomic<int> enabled {-1};
+  std::atomic<int> threads {0};
+  std::atomic<int> minFrames {1024};
+  std::atomic<int> minChunk {128};
+};
+
+NAM_A2FrameOMPRuntimeConfig& NAM_A2FrameOMPRuntime()
+{
+  static NAM_A2FrameOMPRuntimeConfig config;
+  return config;
+}
+
+int NAM_A2RuntimeClamp(const int value, const int minimum, const int maximum)
+{
+  return std::clamp(value, minimum, maximum);
+}
+
 int NAM_A2EnvInt(const char* name, int defaultValue, int minValue, int maxValue)
 {
   const char* v = std::getenv(name);
@@ -1289,6 +1309,28 @@ bool film_inactive(const nlohmann::json& layer, const char* key)
 // -----------------------------------------------------------------------------
 // Public API
 // -----------------------------------------------------------------------------
+void SetFrameOMPRuntimeConfig(const bool enabled, const int threads, const int minFrames, const int minChunk)
+{
+#if defined(_OPENMP)
+  auto& runtime = NAM_A2FrameOMPRuntime();
+  runtime.enabled.store(enabled ? 1 : 0);
+  runtime.threads.store(NAM_A2RuntimeClamp(threads, 0, 64));
+  runtime.minFrames.store(NAM_A2RuntimeClamp(minFrames, 1, 1048576));
+  runtime.minChunk.store(NAM_A2RuntimeClamp(minChunk, 32, 1048576));
+#else
+  (void)enabled;
+  (void)threads;
+  (void)minFrames;
+  (void)minChunk;
+#endif
+}
+
+bool is_a2_fast_dsp(const nam::DSP* dsp)
+{
+  return dynamic_cast<const A2FastModel<3>*>(dsp) != nullptr
+         || dynamic_cast<const A2FastModel<8>*>(dsp) != nullptr;
+}
+
 bool is_a2_shape(const nlohmann::json& config, int* channels)
 {
   // Exactly one layer array
