@@ -14,6 +14,7 @@ jobs:
           ref: 7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873
           submodules: recursive
       - run: |
+          sed -i 's/source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES/source_group(NAM FILES/' tools/CMakeLists.txt
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
           cmake --build build --parallel 3 --target run_tests
           ./build/tools/run_tests
