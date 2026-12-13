@@ -135,6 +135,16 @@ jobs:
           repository: DLC86/NAM-On-Steroids
           ref: ${{ matrix.ref }}
           submodules: recursive
+      - name: Install candidate Core in native plugin targets
+        shell: bash
+        run: |
+          for core in NeuralAmpModelerCore ParametricCore; do
+            if test -f "$core/.git"; then
+              git -C "$core" fetch --no-tags https://github.com/DLC86/NeuralAmpModelerCore.git "$GITHUB_SHA"
+              git -C "$core" checkout --detach "$GITHUB_SHA"
+              git -C "$core" submodule update --init --recursive
+            fi
+          done
       - name: Fetch iPlug2 build dependencies
         shell: bash
         run: |
