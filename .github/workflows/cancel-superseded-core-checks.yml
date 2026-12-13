@@ -1,0 +1,25 @@
+name: Stop superseded Core validation runs
+
+on:
+  push:
+    branches: [compat/cancel-superseded-core-checks]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop earlier candidate runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for run in 49150473924 49150685075 49150843396 49150862566; do
+            status="$(gh run view "$run" --json status --jq .status)"
+            if [ "$status" != completed ]; then
+              gh run cancel "$run" --force
+            fi
+          done
