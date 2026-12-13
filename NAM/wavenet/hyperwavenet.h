@@ -47,6 +47,14 @@ public:
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
 
+  using WaveNet::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override
+  {
+    // Processing applies pending control values before filling the history.
+    // The static WaveNet cache can otherwise reuse history for the previous weights.
+    DSP::prewarm(constantInput, constantOutput);
+  }
+
   // Opt-in, allocation-free single-network weight interpolation. The
   // hypernetwork runs once per SetParams; intermediate updates only load
   // interpolated weights into the *same* WaveNet. 0 disables smoothing.
