@@ -131,3 +131,5 @@ if(NAM_ENABLE_A2_FAST)
   add_executable(test_film_a2 EXCLUDE_FROM_ALL test/test_film_a2.cpp ${NAM_SOURCES})
   add_executable(test_film_a2_fold EXCLUDE_FROM_ALL test/test_film_a2_fold.cpp)
 endif()
+
+add_executable(test_shared_core_time_scale EXCLUDE_FROM_ALL test/test_shared_core_time_scale.cpp ${NAM_SOURCES})

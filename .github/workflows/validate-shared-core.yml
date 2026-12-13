@@ -5,7 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
+  baseline:
+    name: Existing Core regression baseline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 7c7ad6e59e2bd6a94ecbc15486e0d6d14a87a873
+          submodules: recursive
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --parallel 3 --target run_tests
+          ./build/tools/run_tests
   core:
+    name: Shared Core A2 and model regression
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -14,8 +27,10 @@ jobs:
       - name: Build native Core tests
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
-          cmake --build build --parallel 3 --target run_tests test_a2_simd_layer
-      - name: Run existing Core and A2 SIMD tests
+          cmake --build build --parallel 3 --target run_tests test_a2_simd_layer test_shared_core_time_scale
+      - name: Verify A2 SIMD and time-scaled phase parity
         run: |
           ./build/tools/test_a2_simd_layer
-          ./build/tools/run_tests
+          ./build/tools/test_shared_core_time_scale
+      - name: Run existing Core tests
+        run: ./build/tools/run_tests

@@ -445,6 +445,7 @@ std::unique_ptr<DSP> SlimmableWavenet::_create_wavenet_for_channels(const std::v
   auto model = std::make_unique<wavenet::WaveNet>(_in_channels, *params_ptr, _head_scale, _with_head, std::nullopt,
                                                   std::move(weights), std::move(condition_dsp), sampleRate);
   model->SetPrewarmOnReset(GetPrewarmOnReset());
+  model->SetTimeScale(_time_scale);
   return model;
 }
 
@@ -494,7 +495,27 @@ void SlimmableWavenet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const in
     _current_channels = std::move(pack->channels);
   }
   if (_active_model)
-    _active_model->process(input, output, num_frames);
+  _active_model->process(input, output, num_frames);
+}
+
+bool SlimmableWavenet::SupportsStridedProcess() const
+{
+  return _active_model && _active_model->SupportsStridedProcess();
+}
+
+void SlimmableWavenet::process_strided(
+  const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride, const int num_frames)
+{
+  if (auto pack = _pending_exchange_take_acq_rel())
+  {
+    _active_model = std::move(pack->model);
+    _current_channels = std::move(pack->channels);
+  }
+
+  if (!_active_model || !_active_model->SupportsStridedProcess())
+    throw std::runtime_error("SlimmableWavenet active model does not support strided processing.");
+
+  _active_model->process_strided(input, inputStride, output, outputStride, num_frames);
 }
 
 void SlimmableWavenet::prewarm()
@@ -524,6 +545,15 @@ void SlimmableWavenet::Reset(const double sampleRate, const int maxBufferSize)
     pending->model->Reset(sampleRate, maxBufferSize);
 }
 
+void SlimmableWavenet::SetTimeScale(const int scale)
+{
+  _time_scale = std::max(1, scale);
+  if (_active_model)
+    _active_model->SetTimeScale(_time_scale);
+  if (auto pending = _pending_load_acquire())
+    pending->model->SetTimeScale(_time_scale);
+}
+
 void SlimmableWavenet::SetPrewarmOnReset(const bool prewarmOnReset)
 {
   DSP::SetPrewarmOnReset(prewarmOnReset);
@@ -541,6 +571,11 @@ void SlimmableWavenet::SetSlimmableSize(const double val)
 std::vector<double> SlimmableWavenet::GetSlimmableSizeBreakpoints() const
 {
   return get_ratio_breakpoints(_per_array_allowed_channels);
+}
+
+std::unique_ptr<DSP> SlimmableWavenet::CloneForPhase() const
+{
+  return _active_model ? _active_model->CloneForPhase() : nullptr;
 }
 
 // ============================================================================

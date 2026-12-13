@@ -56,12 +56,17 @@ public:
                    double expected_sample_rate);
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override;
+  bool SupportsStridedProcess() const override;
+  void process_strided(const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride,
+                       const int num_frames) override;
   void prewarm() override;
   void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
   void Reset(const double sampleRate, const int maxBufferSize) override;
   void SetPrewarmOnReset(const bool prewarmOnReset) override;
+  void SetTimeScale(const int scale) override;
   void SetSlimmableSize(const double val) override;
   std::vector<double> GetSlimmableSizeBreakpoints() const override;
+  std::unique_ptr<DSP> CloneForPhase() const override;
 
 protected:
   int GetPrewarmSamples() override { return 0; }
@@ -93,6 +98,7 @@ private:
   std::vector<int> _current_channels;
   int _current_buffer_size = 0;
   double _current_sample_rate = 0.0;
+  int _time_scale = 1;
 
   std::vector<int> _get_channels_for_slimmable_size(const double val) const;
   std::unique_ptr<DSP> _create_wavenet_for_channels(const std::vector<int>& target_channels);

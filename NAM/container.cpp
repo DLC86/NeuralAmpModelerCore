@@ -55,6 +55,24 @@ void ContainerModel::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int 
   _submodels[active_index].model->process(input, output, num_frames);
 }
 
+bool ContainerModel::SupportsStridedProcess() const
+{
+  const size_t activeIndex = _active_index.load(std::memory_order_acquire);
+  return activeIndex < _submodels.size() && _submodels[activeIndex].model
+         && _submodels[activeIndex].model->SupportsStridedProcess();
+}
+
+void ContainerModel::process_strided(
+  const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride, const int num_frames)
+{
+  const size_t activeIndex = _active_index.load(std::memory_order_acquire);
+  if (activeIndex >= _submodels.size() || !_submodels[activeIndex].model
+      || !_submodels[activeIndex].model->SupportsStridedProcess())
+    throw std::runtime_error("ContainerModel active child does not support strided processing.");
+
+  _submodels[activeIndex].model->process_strided(input, inputStride, output, outputStride, num_frames);
+}
+
 void ContainerModel::prewarm()
 {
   const size_t active_index = _active_index.load(std::memory_order_acquire);
@@ -86,6 +104,14 @@ void ContainerModel::Reset(const double sampleRate, const int maxBufferSize)
 
   const size_t active_index = _active_index.load(std::memory_order_acquire);
   _submodels[active_index].model->Reset(sampleRate, maxBufferSize);
+}
+
+void ContainerModel::SetTimeScale(const int scale)
+{
+  std::lock_guard<std::mutex> lock(_slim_set_mutex);
+  _time_scale = std::max(1, scale);
+  for (auto& submodel : _submodels)
+    submodel.model->SetTimeScale(_time_scale);
 }
 
 size_t ContainerModel::_get_index_for_slimmable_size(const double val) const
@@ -121,6 +147,7 @@ void ContainerModel::SetSlimmableSize(const double val)
   }
   // Setting _active_index puts the model in the RT path, so reset before doing that.
   const double sr = mHaveExternalSampleRate ? mExternalSampleRate : mExpectedSampleRate;
+  _submodels[active_index].model->SetTimeScale(_time_scale);
   _submodels[active_index].model->Reset(sr, GetMaxBufferSize());
 
   // Finally set when we're ready:
@@ -143,6 +170,18 @@ int ContainerModel::GetPrewarmSamples()
   const size_t active_index = _active_index.load(std::memory_order_acquire);
 
   return _submodels[active_index].model->GetPrewarmSamples();
+}
+
+std::unique_ptr<DSP> ContainerModel::CloneForPhase() const
+{
+  // A phase lane only needs the currently selected child. Returning that child
+  // directly avoids duplicating every inactive SlimmableContainer submodel for
+  // each oversampling phase.
+  const size_t activeIndex = _active_index.load(std::memory_order_acquire);
+  if (activeIndex >= _submodels.size() || !_submodels[activeIndex].model)
+    return nullptr;
+
+  return _submodels[activeIndex].model->CloneForPhase();
 }
 
 // =============================================================================

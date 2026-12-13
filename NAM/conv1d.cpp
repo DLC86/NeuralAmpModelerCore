@@ -2,6 +2,7 @@
 #include "kernel_weight_smoothing.h"
 #include "compiler.h"
 #include <cassert>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -94,7 +95,8 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   }
 
   this->_num_groups = groups;
-  this->_dilation = _dilation;
+  this->_base_dilation = std::max(1, _dilation);
+  this->_dilation = this->_base_dilation;
 
   // Check for depthwise convolution: groups == in_channels == out_channels
   // In this case, each channel is processed independently with a single weight per kernel tap,
@@ -143,6 +145,18 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   _cached_prewarm_state.resize(in_channels);
   _cached_prewarm_state.setZero();
   _has_cached_prewarm_state = false;
+}
+
+void Conv1D::SetDilationScale(const int scale)
+{
+  const int dilation_scale = std::max(1, scale);
+  if (this->_dilation_scale == dilation_scale)
+    return;
+  this->_dilation_scale = dilation_scale;
+  this->_dilation = this->_base_dilation * this->_dilation_scale;
+  _has_cached_prewarm_state = false;
+  if (_max_buffer_size > 0)
+    SetMaxBufferSize(_max_buffer_size);
 }
 
 void Conv1D::set_size_and_weights_(const int in_channels, const int out_channels, const int kernel_size,

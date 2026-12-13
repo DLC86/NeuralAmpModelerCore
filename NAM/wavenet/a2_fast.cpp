@@ -28,6 +28,11 @@
   #include <atomic>
   #include <cmath>
   #include <cstddef>
+  #include <cstdlib>
+  #include <limits>
+  #if defined(_OPENMP)
+    #include <omp.h>
+  #endif
   #include <cstring>
   #include <iterator>
   #include <memory>
@@ -50,6 +55,96 @@ namespace a2_fast
 
 namespace
 {
+
+#if defined(_OPENMP)
+int NAM_A2EnvInt(const char* name, int defaultValue, int minValue, int maxValue)
+{
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0')
+    return defaultValue;
+
+  char* end = nullptr;
+  const long parsed = std::strtol(v, &end, 10);
+  if (end == v)
+    return defaultValue;
+
+  if (parsed < minValue)
+    return minValue;
+  if (parsed > maxValue)
+    return maxValue;
+  return static_cast<int>(parsed);
+}
+
+bool NAM_A2EnvFlag(const char* name, bool defaultValue)
+{
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0')
+    return defaultValue;
+
+  return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
+int NAM_A2FrameOMPThreads()
+{
+  auto& runtime = NAM_A2FrameOMPRuntime();
+  const int runtimeThreads = runtime.threads.load();
+  if (runtimeThreads > 0)
+    return NAM_A2RuntimeClamp(runtimeThreads, 1, 64);
+
+  const unsigned hardware = std::thread::hardware_concurrency();
+  const int logical = hardware > 0 ? static_cast<int>(hardware) : 4;
+  const int fallback = std::max(2, logical - 4);
+  return NAM_A2EnvInt("NAM_A2_FRAME_OMP_THREADS", fallback, 1, 64);
+}
+
+int NAM_A2FrameOMPMinFrames()
+{
+  auto& runtime = NAM_A2FrameOMPRuntime();
+  const int runtimeMinFrames = runtime.minFrames.load();
+  if (runtimeMinFrames > 0)
+    return NAM_A2RuntimeClamp(runtimeMinFrames, 1, 1048576);
+
+  return NAM_A2EnvInt("NAM_A2_FRAME_OMP_MIN_FRAMES", 1024, 1, 1048576);
+}
+
+int NAM_A2FrameOMPMinChunk()
+{
+  auto& runtime = NAM_A2FrameOMPRuntime();
+  const int runtimeMinChunk = runtime.minChunk.load();
+  if (runtimeMinChunk > 0)
+    return NAM_A2RuntimeClamp(runtimeMinChunk, 32, 1048576);
+
+  return NAM_A2EnvInt("NAM_A2_FRAME_OMP_MIN_CHUNK", 256, 32, 1048576);
+}
+
+bool NAM_A2FrameOMPEnabled(const int num_frames)
+{
+  auto& runtime = NAM_A2FrameOMPRuntime();
+  const int runtimeEnabled = runtime.enabled.load();
+
+  const bool enabled =
+    runtimeEnabled >= 0 ? (runtimeEnabled != 0) : NAM_A2EnvFlag("NAM_A2_FRAME_OMP", false);
+
+  if (!enabled)
+    return false;
+
+  const int threads = NAM_A2FrameOMPThreads();
+  if (threads <= 1 || num_frames < NAM_A2FrameOMPMinFrames())
+    return false;
+
+  // Keep this dynamic: the plugin UI can change OS Threads at runtime.
+  // The actual processing loop also uses the current numThreads value, but
+  // updating OpenMP here keeps runtime behavior consistent across hosts.
+  omp_set_dynamic(0);
+  omp_set_num_threads(threads);
+
+  // We are parallelizing across frame chunks explicitly. Keep Eigen's own
+  // thread pool disabled to avoid nested OpenMP oversubscription.
+  Eigen::setNbThreads(1);
+
+  return true;
+}
+#endif
 
 // =============================================================================
 // A2FastModel<Channels>
@@ -77,6 +172,12 @@ public:
   static constexpr int kHeadIn = Channels;
 
   A2FastModel(std::vector<float> weights, double expected_sample_rate);
+  A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate);
+  std::unique_ptr<DSP> CloneForPhase() const override;
+  void SetTimeScale(int scale) override;
+  bool SupportsStridedProcess() const override { return true; }
+  void process_strided(const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output,
+                       int outputStride, int num_frames) override;
   ~A2FastModel() override = default;
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
@@ -86,6 +187,7 @@ public:
     if (weights.size() != _weight_count)
       throw std::invalid_argument("A2FastModel: incorrect weight count");
     _load_weights(weights);
+    _weights_modified = true;
     _block_alphas = nullptr;
   }
   void SetWeightRamp(std::span<const float> start, std::span<const float> target) override
@@ -94,6 +196,7 @@ public:
       throw std::invalid_argument("A2FastModel: incorrect weight-ramp size");
     _load_weights(start);
     _load_delta(target);
+    _weights_modified = true;
     _block_alphas = nullptr;
   }
   void SetBlockAlphas(const float* alphas) noexcept override { _block_alphas = alphas; }
@@ -175,8 +278,13 @@ private:
   std::vector<float> _cond; // float32 copy of the double NAM_SAMPLE input, reused each block
   std::vector<float> _head_out; // float32 head output before writing to NAM_SAMPLE
 
+  std::shared_ptr<const std::vector<float>> _initial_weights;
+  bool _weights_modified = false;
+  int _time_scale = 1;
+  int _head_dilation = 1;
   int _prewarm_samples = 0;
   size_t _weight_count = 0;
+  void UpdateDilations();
   const float* _block_alphas = nullptr; // only nonnull for ramped DSP blocks
 
   void _load_weights(std::span<const float> weights);
@@ -200,7 +308,13 @@ private:
 // -----------------------------------------------------------------------------
 template <int Channels>
 A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_sample_rate)
-: DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate)
+: A2FastModel(std::make_shared<const std::vector<float>>(std::move(weights)), expected_sample_rate)
+{
+}
+
+template <int Channels>
+A2FastModel<Channels>::A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate)
+: DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate), _initial_weights(std::move(weights))
 {
   for (int i = 0; i < kNumLayers; i++)
   {
@@ -211,8 +325,44 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
     _layers[i].conv_delta.assign(_layers[i].conv_w.size(), 0.0f);
   }
 
-  _load_weights(weights);
-  _weight_count = weights.size();
+  _load_weights(*_initial_weights);
+  _weight_count = _initial_weights->size();
+  UpdateDilations();
+}
+
+template <int Channels>
+std::unique_ptr<DSP> A2FastModel<Channels>::CloneForPhase() const
+{
+  if (_weights_modified)
+    return nullptr;
+  auto clone = std::make_unique<A2FastModel<Channels>>(_initial_weights, GetExpectedSampleRate());
+  clone->SetTimeScale(_time_scale);
+  clone->SetPrewarmOnReset(GetPrewarmOnReset());
+  return clone;
+}
+
+template <int Channels>
+void A2FastModel<Channels>::SetTimeScale(int scale)
+{
+  scale = std::max(1, scale);
+  if (scale == _time_scale)
+    return;
+  _time_scale = scale;
+  UpdateDilations();
+  if (GetMaxBufferSize() > 0)
+    SetMaxBufferSize(GetMaxBufferSize());
+}
+
+template <int Channels>
+void A2FastModel<Channels>::UpdateDilations()
+{
+  _head_dilation = _time_scale;
+  for (int i = 0; i < kNumLayers; ++i)
+  {
+    auto& layer = _layers[i];
+    layer.dilation = kDilations[i] * _time_scale;
+    layer.max_lookback = (layer.kernel_size - 1) * layer.dilation;
+  }
 
   // Receptive field = 1 (the sample being produced) + sum of per-layer lookbacks +
   // (head kernel - 1). The leading 1 matches the generic WaveNet's prewarm count
@@ -221,7 +371,7 @@ A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_s
   int prewarm = 1;
   for (int i = 0; i < kNumLayers; i++)
     prewarm += _layers[i].max_lookback;
-  prewarm += kHeadKernelSize - 1;
+  prewarm += (kHeadKernelSize - 1) * _head_dilation;
   _prewarm_samples = prewarm;
 }
 
@@ -396,7 +546,7 @@ void A2FastModel<Channels>::SetMaxBufferSize(int maxBufferSize)
   #endif
   }
 
-  const int head_lookback = kHeadKernelSize - 1;
+  const int head_lookback = (kHeadKernelSize - 1) * _head_dilation;
   #if NAM_A2_RING_MODE == 1
   _head_pow2_size = next_pow2(head_lookback + maxBufferSize);
   _head_pow2_mask = _head_pow2_size - 1;
@@ -468,7 +618,7 @@ void A2FastModel<Channels>::_head_ring_write(int num_frames)
     hist + static_cast<size_t>(_head_pow2_size) * Channels, hist, static_cast<size_t>(mbs) * Channels * sizeof(float));
   _head_write_pos = (wp + num_frames) & _head_pow2_mask;
   #else
-  const int keep = kHeadKernelSize - 1;
+  const int keep = (kHeadKernelSize - 1) * _head_dilation;
   if (_head_write_pos + num_frames > _head_history_cols)
   {
     std::memmove(_head_history.data(), _head_history.data() + static_cast<size_t>(_head_write_pos - keep) * Channels,
@@ -515,7 +665,12 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   const a2_simd::LayerView simdView{windows, L.conv_w.data(), L.conv_b.data(),
     L.mixin_w.data(), L.l1x1_w.data(), L.l1x1_b.data(), cond,
     _layer_in.data(), _head_sum.data(), K, num_frames};
+#if defined(_OPENMP)
+  if (!(Channels == 8 && NAM_A2FrameOMPEnabled(num_frames)) &&
+      a2_simd::Process<Channels>(simdView)) return;
+#else
   if (a2_simd::Process<Channels>(simdView)) return;
+#endif
 
   // Two conv strategies, dispatched at compile time on Channels:
   //
@@ -646,6 +801,59 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   }
   else
   {
+    #if defined(_OPENMP)
+    using MatCC = Eigen::Matrix<float, Channels, Channels>;
+    using MatCDyn = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
+    using VecC = Eigen::Matrix<float, Channels, 1>;
+    using RowDyn = Eigen::Matrix<float, 1, Eigen::Dynamic>;
+    if (NAM_A2FrameOMPEnabled(num_frames))
+    {
+      const int maxThreads = NAM_A2FrameOMPThreads();
+      const int minFramesPerThread = NAM_A2FrameOMPMinChunk();
+      const int wantedChunks = std::max(1, (num_frames + minFramesPerThread - 1) / minFramesPerThread);
+      const int chunks = std::max(1, std::min(maxThreads, wantedChunks));
+
+      Eigen::Map<const VecC> conv_b_vec(L.conv_b.data());
+      Eigen::Map<const VecC> mixin_vec(L.mixin_w.data());
+      Eigen::Map<const MatCC> l1x1_mat(L.l1x1_w.data());
+      Eigen::Map<const VecC> l1x1_b_vec(L.l1x1_b.data());
+
+      #pragma omp parallel for schedule(static) num_threads(chunks)
+      for (int chunk = 0; chunk < chunks; chunk++)
+      {
+        const int begin = (num_frames * chunk) / chunks;
+        const int end = (num_frames * (chunk + 1)) / chunks;
+        const int n = end - begin;
+        if (n <= 0)
+          continue;
+
+        Eigen::Map<const RowDyn> cond_row(cond + begin, 1, n);
+        Eigen::Map<MatCDyn> zblock(_z.data() + static_cast<size_t>(begin) * Channels, Channels, n);
+        Eigen::Map<MatCDyn> hsum_block(_head_sum.data() + static_cast<size_t>(begin) * Channels, Channels, n);
+        Eigen::Map<MatCDyn> lin_block(_layer_in.data() + static_cast<size_t>(begin) * Channels, Channels, n);
+
+        zblock.setZero();
+
+        for (int k = 0; k < K; k++)
+        {
+          const int tap_base = tap_base_phys(K - 1 - k) + begin;
+          Eigen::Map<const MatCC> W(&L.conv_w[static_cast<size_t>(k) * Channels * Channels]);
+          Eigen::Map<const MatCDyn> input_block(&L.history[static_cast<size_t>(tap_base) * Channels], Channels, n);
+          zblock.noalias() += W * input_block;
+        }
+
+        zblock.colwise() += conv_b_vec;
+        zblock.noalias() += mixin_vec * cond_row;
+        zblock = (zblock.array() < 0.0f).select(zblock.array() * kLeakySlope, zblock.array());
+
+        hsum_block += zblock;
+        lin_block.noalias() += l1x1_mat * zblock;
+        lin_block.colwise() += l1x1_b_vec;
+      }
+
+      return;
+    }
+    #endif
   #if NAM_A2_FRAME_TILE > 0
     if (num_frames <= 32)
     {
@@ -915,10 +1123,10 @@ void A2FastModel<Channels>::_head_forward(float* output, int num_frames)
   _head_ring_write(num_frames);
   #if NAM_A2_RING_MODE == 1
   const int mask = _head_pow2_mask;
-  auto col_of = [&](int f, int k) { return (_head_write_pos - num_frames + f - (kHeadKernelSize - 1 - k)) & mask; };
+  auto col_of = [&](int f, int k) { return (_head_write_pos - num_frames + f - (kHeadKernelSize - 1 - k) * _head_dilation) & mask; };
   #else
   const int base = _head_write_pos - num_frames;
-  auto col_of = [&](int f, int k) { return base + f - (kHeadKernelSize - 1 - k); };
+  auto col_of = [&](int f, int k) { return base + f - (kHeadKernelSize - 1 - k) * _head_dilation; };
   #endif
 
   for (int f = 0; f < num_frames; f++)
@@ -944,11 +1152,11 @@ void A2FastModel<Channels>::_head_forward_smooth(float* output, int frames)
 #if NAM_A2_RING_MODE == 1
   const int mask = _head_pow2_mask;
   auto col = [&](int f, int k) {
-    return (_head_write_pos - frames + f - (kHeadKernelSize - 1 - k)) & mask;
+    return (_head_write_pos - frames + f - (kHeadKernelSize - 1 - k) * _head_dilation) & mask;
   };
 #else
   const int base = _head_write_pos - frames;
-  auto col = [&](int f, int k) { return base + f - (kHeadKernelSize - 1 - k); };
+  auto col = [&](int f, int k) { return base + f - (kHeadKernelSize - 1 - k) * _head_dilation; };
 #endif
   for (int f = 0; f < frames; ++f) {
     const float a = _block_alphas[f];
@@ -967,18 +1175,22 @@ void A2FastModel<Channels>::_head_forward_smooth(float* output, int frames)
 template <int Channels>
 void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames)
 {
+  process_strided(input[0], 1, output[0], 1, num_frames);
+}
+
+template <int Channels>
+void A2FastModel<Channels>::process_strided(const NAM_SAMPLE* in0, int inputStride, NAM_SAMPLE* out0,
+                                           int outputStride, int num_frames)
+{
   if (num_frames > GetMaxBufferSize())
     SetMaxBufferSize(num_frames);
-
-  const NAM_SAMPLE* in0 = input[0];
-  NAM_SAMPLE* out0 = output[0];
 
   // Rechannel: layer_in[c, f] = _rechannel_w[c] * input[f] for c in Channels.
   // Also prepare float cond buffer (input copied to float for inner loops).
   float* cond = _cond.data();
   for (int f = 0; f < num_frames; f++)
   {
-    const float x = static_cast<float>(in0[f]);
+    const float x = static_cast<float>(in0[static_cast<size_t>(f) * inputStride]);
     cond[f] = x;
     float* lin = &_layer_in[static_cast<size_t>(f) * Channels];
     if (_block_alphas) {
@@ -1008,7 +1220,7 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
   else
     _head_forward(head_out, num_frames);
   for (int f = 0; f < num_frames; f++)
-    out0[f] = static_cast<NAM_SAMPLE>(head_out[f]);
+    out0[static_cast<size_t>(f) * outputStride] = static_cast<NAM_SAMPLE>(head_out[f]);
 }
 
 // -----------------------------------------------------------------------------

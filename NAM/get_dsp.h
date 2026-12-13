@@ -66,6 +66,13 @@ void verify_config_version(const std::string versionStr);
 const std::string LATEST_FULLY_SUPPORTED_NAM_FILE_VERSION = "0.7.0";
 const std::string EARLIEST_SUPPORTED_NAM_FILE_VERSION = "0.5.0";
 
+enum class OversampleEngine
+{
+  Auto,
+  DilationScale,
+  Polyphase
+};
+
 /// \brief Options that control DSP loading behavior
 struct DspLoadOptions
 {
@@ -75,7 +82,12 @@ struct DspLoadOptions
   /// during get_dsp(), or true to force prewarm during get_dsp(). When an override is provided, the returned model is
   /// restored to the caller's previous prewarm-on-reset default before get_dsp() returns.
   std::optional<bool> prewarm = std::nullopt;
+  int oversampleFactor = 1;
+  OversampleEngine oversampleEngine = OversampleEngine::Auto;
+  int oversampleThreads = 1;
 };
+
+using DSPLoadOptions = DspLoadOptions;
 
 /// \brief Get NAM from a .nam model or mono/stereo .wav impulse response
 /// \param config_filename Path to the .nam model or .wav impulse response file

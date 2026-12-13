@@ -73,13 +73,19 @@ void nam::wavenet::detail::Head::CacheStateAsPrewarmed()
     conv.CacheStateAsPrewarmed();
 }
 
+void nam::wavenet::detail::Head::SetTimeScale(const int scale)
+{
+  for (auto& conv : _convs)
+    conv.SetDilationScale(scale);
+}
+
 long nam::wavenet::detail::Head::receptive_field() const
 {
   long rf = 1;
   for (size_t i = 0; i < _convs.size(); i++)
   {
     const long k = _convs[i].get_kernel_size();
-    rf += k - 1;
+    rf += (k - 1) * _convs[i].get_dilation();
   }
   return rf;
 }
@@ -441,6 +447,14 @@ void nam::wavenet::detail::LayerArray::SetMaxBufferSize(const int maxBufferSize)
   this->_head_inputs.resize(this->_head_output_size, maxBufferSize);
 }
 
+void nam::wavenet::detail::LayerArray::SetTimeScale(const int scale)
+{
+  for (auto& layer : _layers)
+    layer.SetTimeScale(scale);
+  _head_rechannel.SetDilationScale(scale);
+}
+
+
 long nam::wavenet::detail::LayerArray::get_receptive_field() const
 {
   long result = 0;
@@ -603,13 +617,16 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
                                const std::vector<nam::wavenet::LayerArrayParams>& layer_array_params,
                                const float head_scale, const bool with_head, std::optional<HeadParams> head_params,
                                std::vector<float> weights, std::unique_ptr<DSP> condition_dsp,
-                               const double expected_sample_rate)
+                               const double expected_sample_rate, nlohmann::json clone_config)
 : DSP(in_channels, wave_net_output_channels(layer_array_params, with_head, head_params), expected_sample_rate)
 , _condition_dsp(std::move(condition_dsp))
+, _clone_config(std::move(clone_config))
 , _head_scale(head_scale)
 , _cached_prewarm_input(in_channels)
 , _cached_prewarm_output(NumOutputChannels())
 {
+  _clone_weights = weights;
+
   // Assert that if there's a condition DSP, its input is compatible with what it'll get from this WaveNet:
   if (this->_condition_dsp != nullptr)
   {
@@ -698,6 +715,35 @@ void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
   }
 }
 
+void nam::wavenet::WaveNet::SetTimeScale(const int scale)
+{
+  _time_scale = std::max(1, scale);
+  if (_condition_dsp != nullptr)
+    _condition_dsp->SetTimeScale(_time_scale);
+  for (auto& layer_array : _layer_arrays)
+    layer_array.SetTimeScale(_time_scale);
+  if (_post_stack_head != nullptr)
+    _post_stack_head->SetTimeScale(_time_scale);
+
+  _stack_prewarm_samples = 0;
+  for (const auto& layer_array : _layer_arrays)
+    _stack_prewarm_samples += layer_array.get_receptive_field();
+  if (_post_stack_head != nullptr)
+    _stack_prewarm_samples += _post_stack_head->receptive_field() - 1;
+  mPrewarmSamples = _stack_prewarm_samples + (_condition_dsp ? _condition_dsp->GetPrewarmSamples() : 1);
+}
+
+std::unique_ptr<nam::DSP> nam::wavenet::WaveNet::CloneForPhase() const
+{
+  if (_clone_config.is_null() || _clone_config.empty())
+    return nullptr;
+
+  auto config = parse_config_json(_clone_config, GetExpectedSampleRate());
+  auto clone = config.create(_clone_weights, GetExpectedSampleRate());
+  clone->SetTimeScale(_time_scale);
+  return clone;
+}
+
 void nam::wavenet::WaveNet::SetMaxBufferSize(const int maxBufferSize)
 {
   DSP::SetMaxBufferSize(maxBufferSize);
@@ -757,6 +803,12 @@ bool nam::wavenet::WaveNet::ConstantInputGivesConstantOutput() const
 
 void nam::wavenet::WaveNet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
 {
+  if (_has_knob_film)
+  {
+    DSP::prewarm(constantInput, constantOutput);
+    return;
+  }
+
   if (_condition_dsp != nullptr)
   {
     if (_condition_dsp->ConstantInputGivesConstantOutput())
@@ -1005,11 +1057,71 @@ void nam::wavenet::WaveNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, con
   }
 }
 
+
+void nam::wavenet::WaveNet::process_strided(
+  const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride, const int num_frames)
+{
+  assert(num_frames <= mMaxBufferSize);
+
+  if (NumInputChannels() != 1 || NumOutputChannels() != 1)
+    throw std::runtime_error("WaveNet::process_strided supports mono models only.");
+
+  for (int j = 0; j < num_frames; j++)
+    this->_condition_input(0, j) = input[static_cast<size_t>(j) * inputStride];
+
+  this->_process_condition(num_frames);
+
+  // Main layer arrays:
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+  {
+    if (i == 0)
+    {
+      this->_layer_arrays[i].Process(this->_condition_input, this->_condition_output, num_frames);
+    }
+    else
+    {
+      Eigen::MatrixXf& prev_layer_outputs = this->_layer_arrays[i - 1].GetLayerOutputs();
+      Eigen::MatrixXf& prev_head_outputs = this->_layer_arrays[i - 1].GetHeadOutputs();
+      this->_layer_arrays[i].Process(prev_layer_outputs, this->_condition_output, prev_head_outputs, num_frames);
+    }
+  }
+
+  auto& final_head_outputs = this->_layer_arrays.back().GetHeadOutputs();
+
+  if (this->_post_stack_head != nullptr)
+  {
+    assert(final_head_outputs.rows() == this->_post_stack_head->in_channels());
+    const int head_in = this->_post_stack_head->in_channels();
+    for (int ch = 0; ch < head_in; ch++)
+    {
+      for (int s = 0; s < num_frames; s++)
+        this->_scaled_head_scratch(ch, s) = this->_head_scale * final_head_outputs(ch, s);
+    }
+
+    this->_post_stack_head->process(this->_scaled_head_scratch, num_frames);
+    const Eigen::MatrixXf& head_out = this->_post_stack_head->get_last_output();
+    assert(head_out.rows() == 1);
+
+    const float* __restrict__ src = head_out.data();
+    for (int s = 0; s < num_frames; s++)
+      output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)src[s];
+    return;
+  }
+
+  assert(final_head_outputs.rows() == 1);
+
+  const float scale = this->_head_scale;
+  const float* __restrict__ src = final_head_outputs.data();
+  for (int s = 0; s < num_frames; s++)
+    output[static_cast<size_t>(s) * outputStride] = (NAM_SAMPLE)(scale * src[s]);
+}
+
 // Config parser - extracts all configuration from JSON without constructing the DSP
 nam::wavenet::WaveNetConfig nam::wavenet::parse_config_json(const nlohmann::json& config,
                                                             const double expectedSampleRate)
 {
   WaveNetConfig wc;
+  wc.raw_config = config;
 
   // Condition DSP (eagerly built via get_dsp)
   if ((config.find("condition_dsp") != config.end()) && !config["condition_dsp"].is_null())
@@ -1376,7 +1488,7 @@ std::unique_ptr<nam::DSP> nam::wavenet::WaveNetConfig::create(std::vector<float>
 {
   return std::make_unique<nam::wavenet::WaveNet>(in_channels, layer_array_params, head_scale, with_head,
                                                  std::move(head_params), std::move(weights), std::move(condition_dsp),
-                                                 sampleRate);
+                                                 sampleRate, std::move(raw_config));
 }
 
 namespace

@@ -44,7 +44,8 @@ public:
   /// \param expected_sample_rate Expected sample rate in Hz (-1.0 if unknown)
   WaveNet(const int in_channels, const std::vector<LayerArrayParams>& layer_array_params, const float head_scale,
           const bool with_head, std::optional<HeadParams> head_params, std::vector<float> weights,
-          std::unique_ptr<DSP> condition_dsp, const double expected_sample_rate = -1.0);
+          std::unique_ptr<DSP> condition_dsp, const double expected_sample_rate = -1.0,
+          nlohmann::json clone_config = nullptr);
 
   /// \brief Destructor
   ~WaveNet() = default;
@@ -64,6 +65,11 @@ public:
 
   void SetPrewarmOnReset(const bool prewarmOnReset) override;
 
+  bool SupportsStridedProcess() const override { return NumInputChannels() == 1 && NumOutputChannels() == 1; }
+  void process_strided(const NAM_SAMPLE* input, int inputStride, NAM_SAMPLE* output, int outputStride,
+                       const int num_frames) override;
+  std::unique_ptr<DSP> CloneForPhase() const override;
+
   /// \brief Set model weights from a vector
   /// \param weights Vector containing all model weights
   void set_weights_(std::vector<float>& weights);
@@ -80,6 +86,7 @@ public:
     for (auto& array : _layer_arrays) count += array.KnobFilmLayers().size();
     if (count != films.size() || controls <= 0)
       throw std::invalid_argument("Invalid knob FiLM layer/control count");
+    _has_knob_film = true;
     size_t i = 0;
     for (auto& array : _layer_arrays)
       for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilm(std::move(films[i++]), controls);
@@ -90,6 +97,9 @@ public:
       for (auto& layer : array.KnobFilmLayers()) layer.SetKnobFilmValues(values);
   }
 
+
+  /// \brief Scale internal temporal convolutions for oversampled processing.
+  void SetTimeScale(const int scale) override;
 
 protected:
   // Element-wise arrays:
@@ -127,6 +137,13 @@ protected:
   virtual int _get_condition_dim() const { return NumInputChannels(); };
 
 private:
+  // Retain the compact source configuration and weights so phase clones can be
+  // created from memory without reopening the .nam file.
+  nlohmann::json _clone_config;
+  std::vector<float> _clone_weights;
+  int _time_scale = 1;
+  bool _has_knob_film = false;
+
   std::vector<detail::LayerArray> _layer_arrays;
 
   float _head_scale;
@@ -159,6 +176,7 @@ struct WaveNetConfig : public ModelConfig
   bool with_head;
   std::optional<HeadParams> head_params;
   std::unique_ptr<DSP> condition_dsp;
+  nlohmann::json raw_config;
 
   // Move-only due to unique_ptr
   WaveNetConfig() = default;

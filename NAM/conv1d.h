@@ -113,6 +113,10 @@ public:
   /// \return Dilation factor
   int get_dilation() const { return this->_dilation; };
 
+  /// \brief Scale the base dilation used by this convolution.
+  /// \param scale Integer scale factor, clamped to at least 1
+  void SetDilationScale(const int scale);
+
   /// \brief Check if bias is used
   /// \return true if bias is present, false otherwise
   bool has_bias() const { return this->_bias.size() > 0; };
@@ -143,6 +147,7 @@ protected:
   Eigen::VectorXf _bias;
   Eigen::VectorXf _ramp_bias;
   bool _ramp_bias_changed = false;
+  int _base_dilation = 1;
   int _dilation;
   int _num_groups;
 
@@ -152,5 +157,6 @@ private:
   bool _has_cached_prewarm_state = false;
   Eigen::MatrixXf _output; // Pre-allocated output buffer (out_channels x maxBufferSize)
   int _max_buffer_size = 0; // Stored maxBufferSize
+  int _dilation_scale = 1;
 };
 } // namespace nam

@@ -12,6 +12,7 @@
 #include "get_dsp.h"
 #include "model_config.h"
 #include "parametric_version.h"
+#include "polyphase.h"
 #include "wav.h"
 
 namespace nam
@@ -257,7 +258,7 @@ std::unique_ptr<DSP> create_dsp(std::unique_ptr<ModelConfig> config, std::vector
 namespace
 {
 
-std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
+std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf, const DspLoadOptions& options)
 {
   verify_config_version(conf.version, conf.architecture);
 
@@ -278,6 +279,26 @@ std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
     metadata.output_level = extract("output_level_dbu");
   }
 
+  const bool isWaveNet = conf.architecture == "WaveNet";
+  const bool isWaveNetContainer = conf.architecture == "SlimmableContainer";
+  if (options.oversampleFactor > 1 && conf.expected_sample_rate > 0.0
+      && options.oversampleEngine != OversampleEngine::DilationScale
+      && (isWaveNet || isWaveNetContainer))
+  {
+    std::vector<std::unique_ptr<DSP>> phases;
+    phases.reserve(static_cast<size_t>(options.oversampleFactor));
+    for (int phase = 0; phase < options.oversampleFactor; phase++)
+    {
+      auto phaseConfig =
+        ConfigParserRegistry::instance().parse(conf.architecture, conf.config, conf.expected_sample_rate);
+      phases.push_back(create_dsp(std::move(phaseConfig), conf.weights, metadata));
+    }
+
+    const double oversampledRate = conf.expected_sample_rate * static_cast<double>(options.oversampleFactor);
+    return std::make_unique<PolyphaseOversampledDSP>(
+      std::move(phases), oversampledRate, options.oversampleThreads);
+  }
+
   auto model_config = ConfigParserRegistry::instance().parse(conf.architecture, conf.config, conf.expected_sample_rate);
   return create_dsp(std::move(model_config), std::move(conf.weights), metadata);
 }
@@ -286,11 +307,13 @@ std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
 
 std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options)
 {
+  if (options.oversampleFactor < 1)
+    throw std::invalid_argument("DspLoadOptions::oversampleFactor must be >= 1.");
   if (!options.prewarm.has_value())
-    return get_dsp_with_current_prewarm_default(conf);
+    return get_dsp_with_current_prewarm_default(conf, options);
 
   ScopedPrewarmOnResetDefault scoped_prewarm_default(*options.prewarm);
-  auto dsp = get_dsp_with_current_prewarm_default(conf);
+  auto dsp = get_dsp_with_current_prewarm_default(conf, options);
   if (dsp != nullptr)
     dsp->SetPrewarmOnReset(scoped_prewarm_default.PreviousPrewarmOnReset());
   return dsp;
