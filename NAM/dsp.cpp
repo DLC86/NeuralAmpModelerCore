@@ -67,15 +67,20 @@ nam::DSP::DSP(const int in_channels, const int out_channels, const double expect
 
 void nam::DSP::prewarm()
 {
+  prewarm(nullptr);
+}
+
+void nam::DSP::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
   if (mMaxBufferSize == 0)
   {
     SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
   }
-  const int prewarmSamples = GetPrewarmSamples();
-  if (prewarmSamples == 0)
+  int samplesRemaining = std::max(GetPrewarmSamples(), 0);
+  if (samplesRemaining == 0 && constantOutput == nullptr)
     return;
 
-  const size_t bufferSize = std::max(mMaxBufferSize, 1);
+  const int bufferSize = samplesRemaining == 0 ? 1 : std::max(mMaxBufferSize, 1);
   // Allocate buffers for all channels
   std::vector<std::vector<NAM_SAMPLE>> inputBuffers(mInChannels);
   std::vector<std::vector<NAM_SAMPLE>> outputBuffers(mOutChannels);
@@ -84,7 +89,7 @@ void nam::DSP::prewarm()
 
   for (int ch = 0; ch < mInChannels; ch++)
   {
-    inputBuffers[ch].resize(bufferSize, (NAM_SAMPLE)0.0);
+    inputBuffers[ch].resize(bufferSize, constantInput == nullptr ? (NAM_SAMPLE)0.0 : constantInput[ch]);
     inputPtrs[ch] = inputBuffers[ch].data();
   }
   for (int ch = 0; ch < mOutChannels; ch++)
@@ -93,12 +98,15 @@ void nam::DSP::prewarm()
     outputPtrs[ch] = outputBuffers[ch].data();
   }
 
-  int samplesProcessed = 0;
-  while (samplesProcessed < prewarmSamples)
+  do
   {
     this->process(inputPtrs.data(), outputPtrs.data(), bufferSize);
-    samplesProcessed += bufferSize;
-  }
+    samplesRemaining -= bufferSize;
+  } while (samplesRemaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < mOutChannels; ch++)
+      constantOutput[ch] = outputBuffers[ch].back();
 }
 
 void nam::DSP::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
@@ -724,8 +732,8 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
         const float i3 = in_col[3], i4 = in_col[4], i5 = in_col[5];
         for (int o = 0; o < 8; o++)
         {
-          out_col[o] = weight_ptr[o] * i0 + weight_ptr[8 + o] * i1 + weight_ptr[16 + o] * i2
-                       + weight_ptr[24 + o] * i3 + weight_ptr[32 + o] * i4 + weight_ptr[40 + o] * i5;
+          out_col[o] = weight_ptr[o] * i0 + weight_ptr[8 + o] * i1 + weight_ptr[16 + o] * i2 + weight_ptr[24 + o] * i3
+                       + weight_ptr[32 + o] * i4 + weight_ptr[40 + o] * i5;
         }
       }
     }

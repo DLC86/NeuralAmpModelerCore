@@ -19,11 +19,13 @@
   #endif
 
   #include "a2_fast.h"
+  #include "../standard/a2/model.h"
 // NeuralAudio fast A2 direct kernel weight smoothing
   #include "a2_simd.h"
 
   #include <algorithm>
   #include <array>
+  #include <atomic>
   #include <cmath>
   #include <cstddef>
   #include <cstring>
@@ -1243,5 +1245,49 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
 } // namespace a2_fast
 } // namespace wavenet
 } // namespace nam
+
+namespace nam::a2
+{
+namespace
+{
+std::atomic<Factory> factory{nullptr};
+
+class FactoryConfig final : public ModelConfig
+{
+public:
+  FactoryConfig(SlimmingMode mode, std::unique_ptr<ModelConfig> fallback)
+  : _mode(mode), _fallback(std::move(fallback))
+  {
+  }
+
+  std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
+  {
+    if (const auto external = factory.load(); external != nullptr && sampleRate == kSampleRate)
+      if (auto model = external(_mode, weights))
+        return model;
+    return _fallback->create(std::move(weights), sampleRate);
+  }
+
+private:
+  SlimmingMode _mode;
+  std::unique_ptr<ModelConfig> _fallback;
+};
+} // namespace
+
+Factory set_factory(Factory external)
+{
+  return factory.exchange(external);
+}
+
+std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate)
+{
+  int channels = 0;
+  if (!is_a2_shape(config, &channels))
+    throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
+  auto fallback = wavenet::a2_fast::create_a2_fast_config(config, sampleRate);
+  return std::make_unique<FactoryConfig>(channels == 3 ? SlimmingMode::Lite : SlimmingMode::Full,
+                                        std::move(fallback));
+}
+} // namespace nam::a2
 
 #endif // NAM_ENABLE_A2_FAST

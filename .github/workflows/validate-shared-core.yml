@@ -1,0 +1,21 @@
+name: Validate shared Core 0.7.0
+on:
+  push:
+    branches: [compat/shared-core-0.7.0]
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Build native Core tests
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --parallel 3 --target run_tests test_a2_simd_layer
+      - name: Run existing Core and A2 SIMD tests
+        run: |
+          ./build/tools/test_a2_simd_layer
+          ./build/tools/run_tests
