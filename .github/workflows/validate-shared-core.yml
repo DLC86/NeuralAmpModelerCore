@@ -35,3 +35,82 @@ jobs:
           ./build/tools/test_shared_core_time_scale
       - name: Run existing Core tests
         run: ./build/tools/run_tests
+  consumers:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: NAM On Steroids main (Linux)
+            repo: DLC86/NAM-On-Steroids
+            ref: main
+            kind: nam
+            paths: NeuralAmpModelerCore
+          - label: NAM On Steroids 3.0.0 (Linux)
+            repo: DLC86/NAM-On-Steroids
+            ref: release/v3.0.0
+            kind: nam
+            paths: NeuralAmpModelerCore ParametricCore
+          - label: PNAM Player (Linux)
+            repo: DLC86/NamParametricPlugin
+            ref: main
+            kind: pnam
+            paths: external/nam_core_parametric
+          - label: NeuralAudio (Linux)
+            repo: DLC86/NeuralAudio
+            ref: main
+            kind: neural
+            paths: deps/NeuralAmpModelerCore
+          - label: ParaNAM Trainer playback (Linux)
+            repo: DLC86/ParaNAM-Trainer
+            ref: main
+            kind: trainer
+            paths: external/playback-runtime/external/nam_core_parametric
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure Eigen mirror
+        run: git config --global url.https://github.com/libeigen/eigen.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+      - name: Install shared Core at the original submodule paths
+        env:
+          CORE_PATHS: ${{ matrix.paths }}
+        run: |
+          for core in $CORE_PATHS; do
+            git -C "$core" fetch --no-tags https://github.com/DLC86/NeuralAmpModelerCore.git "$GITHUB_SHA"
+            git -C "$core" checkout --detach "$GITHUB_SHA"
+            git -C "$core" submodule update --init --recursive
+          done
+      - name: Configure, build and test
+        env:
+          CONSUMER: ${{ matrix.kind }}
+        run: |
+          case "$CONSUMER" in
+            nam)
+              sudo apt-get update -qq
+              sudo apt-get install -y libgtk-3-dev libasound2-dev
+              cmake -S NeuralAmpModeler/projects/linux-vst3 -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake --build build-check --parallel 3
+              ctest --test-dir build-check --output-on-failure
+              ;;
+            pnam)
+              sudo apt-get update -qq
+              sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=ON -DNAM_PARAMETRIC_BUILD_TESTS=ON
+              cmake --build build-check --parallel 3 --target nam_model_smoke_test
+              ctest --test-dir build-check --output-on-failure -R '^favero_pnam$'
+              ;;
+            neural)
+              cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake --build build-check --parallel 3 --target pnam_test pnam_render
+              ctest --test-dir build-check --output-on-failure
+              ;;
+            trainer)
+              cmake -S native -B build-check -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+              cmake --build build-check --parallel 3 --target paranam_playback compare_a2_simd_parity
+              ./build-check/compare_a2_simd_parity
+              ;;
+          esac
