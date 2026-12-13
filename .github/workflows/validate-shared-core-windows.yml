@@ -1,0 +1,44 @@
+name: Verify Windows Core integration
+
+on:
+  push:
+    branches: [compat/shared-core-0.7.0-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    name: NAM On Steroids ${{ matrix.label }} (Windows)
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: main, ref: c41048bccb2a12632b3c5d45dd93bb32f1f574fc }
+          - { label: 3.0.0, ref: 1ff9df86a105461917e4b38054a9adca7d64f39f }
+    steps:
+      - name: Configure Eigen mirror
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v6
+        with:
+          repository: DLC86/NAM-On-Steroids
+          ref: ${{ matrix.ref }}
+          submodules: recursive
+      - name: Fetch iPlug2 build dependencies
+        shell: bash
+        run: |
+          cd iPlug2/Dependencies/IPlug
+          bash ./download-iplug-sdks.sh
+          cd ..
+          bash ./download-prebuilt-libs.sh
+      - uses: microsoft/setup-msbuild@v3
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+          architecture: x64
+      - name: Build Windows plugin
+        working-directory: NeuralAmpModeler/scripts
+        run: |
+          .\makedist-win.bat full zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
