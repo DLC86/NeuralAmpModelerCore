@@ -22,6 +22,7 @@
   #include "../standard/a2/model.h"
 // NeuralAudio fast A2 direct kernel weight smoothing
   #include "a2_simd.h"
+  #include "a2_planar.h"
 
   #include <algorithm>
   #include <array>
@@ -202,6 +203,9 @@ public:
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
   int GetPrewarmSamples() override { return _prewarm_samples; }
+  void prewarm() override { prewarm(nullptr); }
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override { return _use_planar && !_block_alphas; }
   void SetWeights(std::span<const float> weights) override
   {
     if (weights.size() != _weight_count)
@@ -265,6 +269,12 @@ private:
   };
 
   std::array<Layer, kNumLayers> _layers;
+  const bool _use_planar=NAM_A2_RING_MODE==1 && a2_planar::Enabled();
+  const a2_planar::Backend<Channels> _planar_backend=a2_planar::GetBackend<Channels>(a2_planar::SelectedISA());
+  std::array<a2_planar::Ring<Channels>,kNumLayers> _planar_layers;
+  a2_planar::Ring<Channels> _planar_head;
+  std::vector<float> _planar_alphas;
+  void _process_planar(const NAM_SAMPLE*,int,NAM_SAMPLE*,int,int);
 
   // Rechannel (input_size=1 -> Channels), no bias.
   std::array<float, Channels> _rechannel_w{}, _rechannel_delta{};
@@ -544,6 +554,13 @@ template <int Channels>
 void A2FastModel<Channels>::SetMaxBufferSize(int maxBufferSize)
 {
   DSP::SetMaxBufferSize(maxBufferSize);
+  if(_use_planar) {
+    const int padded=maxBufferSize+a2_planar::Ring<Channels>::pad;
+    _cond.assign(padded,0.f); _head_out.assign(padded,0.f); _planar_alphas.assign(padded,0.f);
+    for(int i=0;i<kNumLayers;++i)_planar_layers[i].prepare(_layers[i].max_lookback,maxBufferSize);
+    _planar_head.prepare((kHeadKernelSize-1)*_head_dilation,maxBufferSize);
+    return;
+  }
 
   _layer_in.assign(static_cast<size_t>(Channels) * maxBufferSize, 0.0f);
   _head_sum.assign(static_cast<size_t>(Channels) * maxBufferSize, 0.0f);
@@ -1190,6 +1207,80 @@ void A2FastModel<Channels>::_head_forward_smooth(float* output, int frames)
   }
 }
 
+// Planar history backend: all 23 layers and the head use time lanes.
+template<int Channels>
+void A2FastModel<Channels>::_process_planar(const NAM_SAMPLE* in,int inputStride,NAM_SAMPLE* out,int outputStride,int frames)
+{
+  const int padded=frames+a2_planar::Ring<Channels>::pad;
+  for(int f=0;f<frames;++f)_cond[f]=static_cast<float>(in[static_cast<size_t>(f)*inputStride]);
+  std::fill(_cond.begin()+frames,_cond.begin()+padded,0.f);
+  const float* alpha=nullptr;
+  if(_block_alphas) {
+    std::copy_n(_block_alphas,frames,_planar_alphas.data());
+    std::fill(_planar_alphas.begin()+frames,_planar_alphas.begin()+padded,0.f);
+    alpha=_planar_alphas.data();
+  }
+  auto& first=_planar_layers.front();
+  for(int c=0;c<Channels;++c) {
+    float* p=first.write()+static_cast<size_t>(c)*first.stride;
+    for(int f=0;f<frames;++f)p[f]=_cond[f]*(_rechannel_w[c]+(alpha?alpha[f]*_rechannel_delta[c]:0.f));
+  }
+  bool parallel=false;
+#if defined(_OPENMP)
+  if constexpr(Channels==8)parallel=!alpha&&NAM_A2FrameOMPEnabled(frames);
+#endif
+  for(int i=0;i<kNumLayers;++i) {
+    auto& ring=_planar_layers[i]; auto& l=_layers[i];
+    ring.sync(frames);
+    std::array<int,15> offsets{};
+    for(int k=0;k<l.kernel_size;++k)offsets[k]=ring.offset((l.kernel_size-1-k)*l.dilation);
+    const bool last=i==kNumLayers-1;
+    auto& next=_planar_layers[last?i:i+1];
+    const a2_planar::LayerView view{
+      ring.data.data(),ring.stride,offsets.data(),l.kernel_size,
+      _cond.data(),alpha,l.conv_w.data(),l.conv_b.data(),l.mixin_w.data(),
+      l.l1x1_w.data(),l.l1x1_b.data(),l.conv_delta.data(),l.conv_b_delta.data(),
+      l.mixin_delta.data(),l.l1x1_delta.data(),l.l1x1_b_delta.data(),
+      l.conv_ramps,l.l1x1_ramps,i==0,last,
+      _planar_head.write(),last?nullptr:next.write(),_planar_head.stride,next.stride};
+    _planar_backend.layer(view,frames,parallel); ring.advance(frames);
+  }
+  _planar_head.sync(frames);
+  std::array<int,kHeadKernelSize> offsets{};
+  for(int k=0;k<kHeadKernelSize;++k)offsets[k]=_planar_head.offset((kHeadKernelSize-1-k)*_head_dilation);
+  const a2_planar::HeadView<Channels> head{
+    _planar_head.data.data(),_planar_head.stride,offsets.data(),_head_w.data(),_head_delta.data(),
+    _head_b,_head_b_delta,_head_scale,_head_scale_delta,alpha,_head_out.data()};
+  _planar_backend.head(head,frames); _planar_head.advance(frames);
+  for(int f=0;f<frames;++f)out[static_cast<size_t>(f)*outputStride]=static_cast<NAM_SAMPLE>(_head_out[f]);
+}
+template<int Channels>
+void A2FastModel<Channels>::prewarm(const NAM_SAMPLE* constantInput,NAM_SAMPLE* constantOutput)
+{
+  if(!_use_planar||_block_alphas){DSP::prewarm(constantInput,constantOutput);return;}
+  if(GetMaxBufferSize()==0)SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+  const float x=constantInput?static_cast<float>(constantInput[0]):0.f;
+  std::array<float,Channels> state{},sum{};
+  for(int c=0;c<Channels;++c)state[c]=x*_rechannel_w[c];
+  for(int i=0;i<kNumLayers;++i) {
+    _planar_layers[i].fill(state);
+    const auto& l=_layers[i]; std::array<float,Channels> a{},next{};
+    for(int o=0;o<Channels;++o) {
+      float z=l.conv_b[o];
+      for(int k=0;k<l.kernel_size;++k)for(int c=0;c<Channels;++c)z+=state[c]*l.conv_w[(k*Channels+c)*Channels+o];
+      z+=x*l.mixin_w[o]; a[o]=std::max(z,.01f*z);sum[o]+=a[o];
+    }
+    for(int o=0;o<Channels;++o) {
+      float r=l.l1x1_b[o];for(int c=0;c<Channels;++c)r+=a[c]*l.l1x1_w[c*Channels+o];
+      next[o]=state[o]+r;
+    }
+    state=next;
+  }
+  _planar_head.fill(sum);
+  float y=_head_b;for(int k=0;k<kHeadKernelSize;++k)for(int c=0;c<Channels;++c)y+=sum[c]*_head_w[k][c];
+  if(constantOutput)constantOutput[0]=static_cast<NAM_SAMPLE>(y*_head_scale);
+}
+
 // DSP::process override
 // -----------------------------------------------------------------------------
 template <int Channels>
@@ -1202,8 +1293,9 @@ template <int Channels>
 void A2FastModel<Channels>::process_strided(const NAM_SAMPLE* in0, int inputStride, NAM_SAMPLE* out0,
                                            int outputStride, int num_frames)
 {
-  if (num_frames > GetMaxBufferSize())
-    SetMaxBufferSize(num_frames);
+  if(num_frames<=0)return;
+  if(num_frames>GetMaxBufferSize())SetMaxBufferSize(num_frames);
+  if(_use_planar) {_process_planar(in0,inputStride,out0,outputStride,num_frames);return;}
 
   // Rechannel: layer_in[c, f] = _rechannel_w[c] * input[f] for c in Channels.
   // Also prepare float cond buffer (input copied to float for inner loops).
