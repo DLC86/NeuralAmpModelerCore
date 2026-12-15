@@ -133,3 +133,15 @@ if(NAM_ENABLE_A2_FAST)
 endif()
 
 add_executable(test_shared_core_time_scale EXCLUDE_FROM_ALL test/test_shared_core_time_scale.cpp ${NAM_SOURCES})
+
+# Diagnostic benchmark built with the same float DSP interface as PNAM Player.
+if(NAM_ENABLE_A2_FAST)
+  add_executable(bench_a2_realtime EXCLUDE_FROM_ALL bench_a2_realtime.cpp ${NAM_SOURCES})
+  target_compile_features(bench_a2_realtime PRIVATE cxx_std_20)
+  target_compile_definitions(bench_a2_realtime PRIVATE NAM_SAMPLE_FLOAT=1 EIGEN_NO_DEBUG=1)
+  if(MSVC)
+    target_compile_options(bench_a2_realtime PRIVATE /O2 /bigobj)
+  else()
+    target_compile_options(bench_a2_realtime PRIVATE -O3)
+  endif()
+endif()

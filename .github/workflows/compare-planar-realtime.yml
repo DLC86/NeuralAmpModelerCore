@@ -1,0 +1,37 @@
+name: Compare legacy and planar A2 real-time cost
+on:
+  push:
+    branches: [diagnostics/a2-planar-realtime]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Configure Eigen mirror
+        shell: bash
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build A/B benchmark
+        run: cmake --build build --parallel 2 --target bench_a2_realtime
+      - name: Compare exact backends in one process
+        shell: bash
+        run: |
+          set -o pipefail
+          unset NAM_DISABLE_A2_TURBO NAM_A2_PLANAR_ISA
+          ./build/tools/bench_a2_realtime | tee a2-ab.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a2-ab-${{ matrix.os }}
+          path: a2-ab.csv
