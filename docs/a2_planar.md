@@ -36,3 +36,6 @@ These overrides use only baseline ARMv8-A NEON instructions. Time scaling,
 mirrored histories and per-sample alpha semantics are unchanged.
 The A72 schedule is a tuning candidate, not an empirically established optimum.
 No speedup is claimed until same-model benchmarks on actual boards have passed.
+
+### Incremental ring mirror
+Only the modified primary prefix is mirrored; wrapped real samples are copied back from the mirror. Blocks outside the mirrored prefix require no history copies. The per-model construction scope permits a diagnostic loader to select a backend without changing the environment or an already-running DSP.

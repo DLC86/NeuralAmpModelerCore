@@ -160,8 +160,8 @@ int main(){
   std::cout<<std::fixed<<std::setprecision(3);
   std::cout<<"channels,block,maxBlock,timeScale,rampMode,backend,mean_us,p50_us,p99_us,p999_us,max_us,mean_ns_per_sample\n";
   for(int c:{3,8})for(int block:{16,32,64,128,256})for(int ramp:{0,1,2}){
-    for(int maxBlock:{block,512}){
-      if(maxBlock==512&&block!=64)continue;
+    for(int maxBlock:{block,512,2048}){
+      if(maxBlock!=block&&block!=64)continue;
       Result prev,planar;
       for(int trial=0;trial<3;++trial){
         if(trial%2){run(planar,c,block,maxBlock,1,ramp,true,trial);run(prev,c,block,maxBlock,1,ramp,false,trial);}

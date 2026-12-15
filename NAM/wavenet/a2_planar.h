@@ -34,10 +34,16 @@ template<int C> struct Ring {
   int offset(int back) const noexcept {return (position-back)&mask;}
   void sync(int n) noexcept {
     const int first=std::min(n,size-position);
+    const int wrapped=n-first;
+    const int refresh=std::max(0,std::min(first,mirror-position));
+    // The wrapped portion was written directly to the mirror. Copy only
+    // real samples back to primary storage, and mirror only the changed
+    // primary prefix. Speculative SIMD lanes are never committed as samples.
+    if(!wrapped&&!refresh)return;
     for(int c=0;c<C;++c) {
       float* p=data.data()+static_cast<size_t>(c)*stride;
-      if(first<n) std::memcpy(p,p+size,static_cast<size_t>(n-first)*sizeof(float));
-      std::memcpy(p+size,p,static_cast<size_t>(mirror)*sizeof(float));
+      if(wrapped) std::memcpy(p,p+size,static_cast<size_t>(wrapped)*sizeof(float));
+      if(refresh) std::memcpy(p+size+position,p+position,static_cast<size_t>(refresh)*sizeof(float));
     }
   }
   void advance(int n) noexcept {position=(position+n)&mask;}
@@ -286,7 +292,17 @@ template<int C> inline Backend<C> GetBackend(ISA isa) noexcept {
 #endif
   return {scalar_layer<C>,scalar_head<C>,ISA::Scalar};
 }
+enum class ConstructionMode { Default, Legacy, Planar };
+inline thread_local ConstructionMode constructionMode=ConstructionMode::Default;
+struct ScopedConstructionMode {
+  ConstructionMode previous;
+  explicit ScopedConstructionMode(ConstructionMode mode) noexcept:previous(constructionMode){constructionMode=mode;}
+  ~ScopedConstructionMode(){constructionMode=previous;}
+  ScopedConstructionMode(const ScopedConstructionMode&)=delete;
+  ScopedConstructionMode& operator=(const ScopedConstructionMode&)=delete;
+};
 inline bool Enabled() noexcept {
+  if(constructionMode!=ConstructionMode::Default)return constructionMode==ConstructionMode::Planar;
   const char* off=std::getenv("NAM_DISABLE_A2_PLANAR");
   const char* turbo=std::getenv("NAM_DISABLE_A2_TURBO");
   return !(off&&std::strcmp(off,"1")==0)&&!(turbo&&std::strcmp(turbo,"1")==0);

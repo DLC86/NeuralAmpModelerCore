@@ -60,13 +60,12 @@ template<int C> void layer(ISA isa,int n,int taps,bool ramp,bool conv,bool resid
     check(y[f],z*(.8f-t*.2f));
   }
 }
-template<int C> void ring() {
-  constexpr int lookback=39,max=67;
+template<int C> void ring(int lookback,int max,int limit) {
   Ring<C> r;r.prepare(lookback,max);
   int position=0;
   auto sample=[](int f,int c){return f<0?0.f:float(f*10+c);};
-  for(int i=0;i<200;++i) {
-    const int n=1+(i*17)%max;
+  for(int i=0;i<400;++i) {
+    const int n=1+(i*17)%limit;
     for(int c=0;c<C;++c) {
       float* p=r.write()+c*r.stride;
       for(int f=0;f<n;++f)p[f]=sample(position+f,c);
@@ -74,7 +73,7 @@ template<int C> void ring() {
       for(int f=n;f<n+Ring<C>::pad;++f)p[f]=-100000.f;
     }
     r.sync(n);
-    for(int c=0;c<C;++c)for(int back=0;back<=lookback;++back)
+    for(int c=0;c<C;++c)for(int back=0;back<=lookback;back+=(lookback>64?std::max(1,lookback/31):1))
       for(int f=0;f<n;++f)check(r.data[c*r.stride+r.offset(back)+f],sample(position-back+f,c));
     r.advance(n);position+=n;
   }
@@ -105,7 +104,15 @@ int main() try {
      GetBackend<3>(ISA::CortexA76).isa!=ISA::NEON)
     throw std::runtime_error("ARM schedule dispatch failed");
 #endif
-  ring<3>();ring<8>();
+  for(int max:{64,67,512,2048})for(int lookback:{0,5,39,1195,2390}) {
+    ring<3>(lookback,max,std::min(max,64));ring<8>(lookback,max,std::min(max,64));
+  }
+  { ScopedConstructionMode mode(ConstructionMode::Legacy);
+    if(Enabled())throw std::runtime_error("construction override failed");
+    { ScopedConstructionMode inner(ConstructionMode::Planar);
+      if(!Enabled())throw std::runtime_error("nested override failed"); }
+    if(Enabled())throw std::runtime_error("override restoration failed");
+  }
   for(auto isa:isas)for(int n:{1,3,7,8,9,16,31,32,63,64,67,127,257})
     for(int k:{6,15})for(bool ramp:{false,true})for(bool c:{false,true})
       for(bool r:{false,true})for(bool first:{false,true})for(bool last:{false,true}) {
