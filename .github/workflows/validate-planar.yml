@@ -52,3 +52,11 @@ jobs:
           ./build/tools/test_shared_core_time_scale
           NAM_DISABLE_A2_PLANAR=1 ./build/tools/test_film_a2
           NAM_DISABLE_A2_PLANAR=1 ./build/tools/test_shared_core_time_scale
+      - name: End-to-end parity with each ARM schedule
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          for isa in neon a72 a76; do
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/run_tests
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/test_film_a2
+            NAM_A2_PLANAR_ISA=$isa ./build/tools/test_shared_core_time_scale
+          done

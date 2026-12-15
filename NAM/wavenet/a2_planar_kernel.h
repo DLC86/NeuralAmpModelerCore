@@ -35,6 +35,14 @@ A2P_ENTRY void A2P_NAME(tile)(const LayerView& v, int f) noexcept {
     A2P_EACH(C*NV, SEED);
 #undef SEED
   }
+#ifdef A2P_ARM_CONV
+  if constexpr(C==8) {
+    A2P_ARM_CONV<NV>(v,f,v.weights,v.bias,a);
+    if constexpr(Ramp) {
+      if(v.convRamps) A2P_ARM_CONV<NV>(v,f,v.weightsDelta,v.biasDelta,d);
+    }
+  } else
+#endif
   for(int k=0;k<v.taps;++k) for(int j=0;j<C;++j) {
     const float* past=v.history+static_cast<size_t>(j)*v.stride+v.offsets[k]+f;
     const float* w=v.weights+(k*C+j)*C;
@@ -111,7 +119,11 @@ A2P_ENTRY void A2P_NAME(tile)(const LayerView& v, int f) noexcept {
 }
 template<int C,bool Ramp>
 A2P_ENTRY void A2P_NAME(layer_impl)(const LayerView& v,int n,bool parallel) noexcept {
+#ifdef A2P_RAMP_LITE_TILE
+  constexpr int NV=Ramp?(C==3?A2P_RAMP_LITE_TILE:A2P_RAMP_FULL_TILE):(C==3?A2P_LITE_TILE:A2P_FULL_TILE);
+#else
   constexpr int NV=Ramp?1:(C==3?A2P_LITE_TILE:A2P_FULL_TILE);
+#endif
   const int count=n/(NV*A2P_WIDTH);
 #if defined(_OPENMP)
   if(parallel && count>1) {
@@ -169,3 +181,7 @@ A2P_ENTRY void A2P_NAME(head)(const HeadView<C>& v,int n) noexcept {
 #undef A2P_MADD
 #undef A2P_LITE_TILE
 #undef A2P_FULL_TILE
+
+#undef A2P_ARM_CONV
+#undef A2P_RAMP_LITE_TILE
+#undef A2P_RAMP_FULL_TILE

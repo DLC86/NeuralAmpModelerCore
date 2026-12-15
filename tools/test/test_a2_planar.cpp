@@ -4,6 +4,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <sstream>
 using namespace nam::wavenet::a2_planar;
 static void check(float x,float y) {
   if(!std::isfinite(x)||!std::isfinite(y)||std::abs(x-y)>6e-6f)
@@ -78,10 +79,32 @@ template<int C> void ring() {
     r.advance(n);position+=n;
   }
 }
+static void cpu_detection() {
+  auto verify=[](const char* text,ISA expected) {
+    std::istringstream input(text);
+    if(DetectArmCPU(input)!=expected)throw std::runtime_error("ARM CPU detection failed");
+  };
+  verify("processor : 0\nCPU implementer : 0x41\nCPU part : 0xd08\nprocessor : 1\nCPU implementer : 0x41\nCPU part : 0xd08\n",ISA::CortexA72);
+  verify("processor : 0\nCPU implementer : 0x41\nCPU part : 0xd0b\n",ISA::CortexA76);
+  verify("processor : 0\nCPU implementer : 0x41\nCPU part : 0xd08\nprocessor : 1\nCPU implementer : 0x41\nCPU part : 0xd0b\n",ISA::NEON);
+  verify("processor : 0\nCPU implementer : 0x41\nCPU part : 0xd0b\nprocessor : 1\n",ISA::NEON);
+  verify("processor : 0\nCPU implementer : 0x51\nCPU part : 0xd0b\n",ISA::NEON);
+  verify("",ISA::NEON);
+}
 int main() try {
+  cpu_detection();
   std::vector<ISA> isas{ISA::Scalar,BestISA()};
   if(BestISA()==ISA::AVX||BestISA()==ISA::AVX2)isas.push_back(ISA::SSE2);
   if(BestISA()==ISA::AVX2)isas.push_back(ISA::AVX);
+#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64)
+  isas.push_back(ISA::NEON);
+  isas.push_back(ISA::CortexA72);
+  isas.push_back(ISA::CortexA76);
+  if(GetBackend<8>(ISA::CortexA72).isa!=ISA::CortexA72||
+     GetBackend<8>(ISA::CortexA76).isa!=ISA::CortexA76||
+     GetBackend<3>(ISA::CortexA76).isa!=ISA::NEON)
+    throw std::runtime_error("ARM schedule dispatch failed");
+#endif
   ring<3>();ring<8>();
   for(auto isa:isas)for(int n:{1,3,7,8,9,16,31,32,63,64,67,127,257})
     for(int k:{6,15})for(bool ramp:{false,true})for(bool c:{false,true})

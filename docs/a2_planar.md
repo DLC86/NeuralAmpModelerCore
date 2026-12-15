@@ -17,6 +17,22 @@ Set NAM_DISABLE_A2_PLANAR=1 before model construction to use the previous
 interleaved engine. NAM_DISABLE_A2_TURBO=1 disables both SIMD experiments.
 NAM_A2_PLANAR_ISA=scalar, sse2 or avx allows safe lower-ISA diagnostics.
 
-Cortex-A72 and Cortex-A76 both use AArch64 NEON. Board-specific tile tuning
-and real hardware performance measurements remain follow-up work. No speedup
-is claimed until parity and same-model benchmarks have passed.
+## ARM schedules
+
+- Cortex-A72 (Pi 4): dedicated lane-FMA convolution with one four-frame
+  vector for Full, two for Lite; Lite ramps also use two vectors.
+- Cortex-A76 (Pi 5): Full uses a two-vector, eight-frame assembly tap loop
+  with alternating load banks; a one-vector loop handles short tails.
+  The delta convolution uses the same kernel when convolution weights change.
+  Lite uses generic NEON, which upstream measurements favor.
+- Generic AArch64: unchanged NEON. On compilers without GNU AArch64 inline
+  assembly, the A76 schedule uses lane-FMA intrinsics.
+- Automatic selection uses homogeneous ARM implementer/part IDs from Linux
+  /proc/cpuinfo at construction; unknown or mixed CPUs stay on generic NEON.
+  Apple Silicon and Windows ARM64 retain generic NEON by default.
+
+For A/B tests set NAM_A2_PLANAR_ISA=neon, a72 or a76 before model creation.
+These overrides use only baseline ARMv8-A NEON instructions. Time scaling,
+mirrored histories and per-sample alpha semantics are unchanged.
+The A72 schedule is a tuning candidate, not an empirically established optimum.
+No speedup is claimed until same-model benchmarks on actual boards have passed.

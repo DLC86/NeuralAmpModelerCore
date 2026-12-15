@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <istream>
+#include <fstream>
+#include <string>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -150,7 +153,95 @@ template<int C> struct HeadView {
 #include "a2_planar_kernel.h"
 #endif
 
-enum class ISA { Scalar,SSE2,AVX,AVX2,NEON };
+#if defined(A2P_NEON)
+#include "a2_planar_arm.h"
+#endif
+#if defined(A2P_NEON)
+#define A2P_NAME(x) a72_##x
+#define A2P_INLINE static A2P_ALWAYS_INLINE 
+#define A2P_ENTRY static A2P_NOINLINE 
+#define A2P_VEC float32x4_t
+#define A2P_WIDTH 4
+#define A2P_LOAD(p) vld1q_f32(p)
+#define A2P_STORE(p,v) vst1q_f32(p,v)
+#define A2P_SPLAT(x) vdupq_n_f32(x)
+#define A2P_ADD(a,b) vaddq_f32(a,b)
+#define A2P_MUL(a,b) vmulq_f32(a,b)
+#define A2P_MAX(a,b) vmaxq_f32(a,b)
+#define A2P_MADD(c,a,b) vfmaq_f32(c,a,b)
+#define A2P_LITE_TILE 2
+#define A2P_FULL_TILE 1
+#define A2P_RAMP_LITE_TILE 2
+#define A2P_RAMP_FULL_TILE 1
+#define A2P_ARM_CONV A72TapLoop
+#include "a2_planar_kernel.h"
+#endif
+#if defined(A2P_NEON)
+#define A2P_NAME(x) a76_##x
+#define A2P_INLINE static A2P_ALWAYS_INLINE 
+#define A2P_ENTRY static A2P_NOINLINE 
+#define A2P_VEC float32x4_t
+#define A2P_WIDTH 4
+#define A2P_LOAD(p) vld1q_f32(p)
+#define A2P_STORE(p,v) vst1q_f32(p,v)
+#define A2P_SPLAT(x) vdupq_n_f32(x)
+#define A2P_ADD(a,b) vaddq_f32(a,b)
+#define A2P_MUL(a,b) vmulq_f32(a,b)
+#define A2P_MAX(a,b) vmaxq_f32(a,b)
+#define A2P_MADD(c,a,b) vfmaq_f32(c,a,b)
+#define A2P_LITE_TILE 4
+#define A2P_FULL_TILE 2
+#define A2P_RAMP_LITE_TILE 1
+#define A2P_RAMP_FULL_TILE 2
+#define A2P_ARM_CONV A76TapLoop
+#include "a2_planar_kernel.h"
+#endif
+
+enum class ISA { Scalar,SSE2,AVX,AVX2,NEON,CortexA72,CortexA76 };
+
+// Only select a CPU-specific schedule automatically on homogeneous Linux
+// ARM systems. Mixed cores and incomplete CPU information use generic NEON.
+inline ISA DetectArmCPU(std::istream& cpuinfo) {
+  ISA found=ISA::NEON;
+  bool have=false,invalid=false,record=false,implSeen=false,partSeen=false;
+  unsigned impl=0,part=0;
+  auto finish=[&] {
+    if(!record)return;
+    const ISA isa=implSeen&&partSeen&&impl==0x41?
+        (part==0xd08?ISA::CortexA72:part==0xd0b?ISA::CortexA76:ISA::NEON):ISA::NEON;
+    if(isa==ISA::NEON||(have&&isa!=found))invalid=true;
+    found=isa;have=true;record=false;implSeen=false;partSeen=false;impl=part=0;
+  };
+  std::string line;
+  while(std::getline(cpuinfo,line)) {
+    const auto colon=line.find(':');
+    if(colon==std::string::npos)continue;
+    std::string key=line.substr(0,colon);
+    while(!key.empty()&&(key.back()==' '||key.back()=='\t'))key.pop_back();
+    if(key=="processor"){finish();record=true;continue;}
+    if(key=="CPU implementer"||key=="CPU part") {
+      const char* value=line.c_str()+colon+1;
+      char* stop=nullptr;
+      const auto n=std::strtoul(value,&stop,0);
+      if(stop==value){invalid=true;continue;}
+      if(key=="CPU implementer"){impl=static_cast<unsigned>(n);implSeen=true;}
+      else {part=static_cast<unsigned>(n);partSeen=true;}
+    }
+  }
+  finish();
+  return have&&!invalid?found:ISA::NEON;
+}
+inline ISA DetectedArmCPU() noexcept {
+#if defined(A2P_NEON) && defined(__linux__)
+  static const ISA cpu=[]() noexcept {
+    try {std::ifstream input("/proc/cpuinfo");return DetectArmCPU(input);}
+    catch(...){return ISA::NEON;}
+  }();
+  return cpu;
+#else
+  return ISA::NEON;
+#endif
+}
 inline ISA BestISA() noexcept {
 #if defined(A2P_X86)
 #if defined(_MSC_VER)
@@ -167,7 +258,7 @@ inline ISA BestISA() noexcept {
 #endif
   return ISA::SSE2;
 #elif defined(A2P_NEON)
-  return ISA::NEON;
+  return DetectedArmCPU();
 #else
   return ISA::Scalar;
 #endif
@@ -183,6 +274,12 @@ template<int C> inline Backend<C> GetBackend(ISA isa) noexcept {
   if(isa==ISA::AVX)return {avx_layer<C>,avx_head<C>,isa};
   if(isa==ISA::SSE2)return {sse2_layer<C>,sse2_head<C>,isa};
 #elif defined(A2P_NEON)
+  if(isa==ISA::CortexA72)return {a72_layer<C>,a72_head<C>,isa};
+  if(isa==ISA::CortexA76) {
+    // The A76 assembly tap schedule is for Full. Lite uses generic NEON.
+    if constexpr(C==8)return {a76_layer<C>,neon_head<C>,isa};
+    else return {neon_layer<C>,neon_head<C>,ISA::NEON};
+  }
   if(isa==ISA::NEON)return {neon_layer<C>,neon_head<C>,isa};
 #else
   (void)isa;
@@ -202,6 +299,10 @@ inline ISA SelectedISA() noexcept {
 #if defined(A2P_X86)
     if(std::strcmp(force,"sse2")==0)return ISA::SSE2;
     if(std::strcmp(force,"avx")==0&&(best==ISA::AVX||best==ISA::AVX2))return ISA::AVX;
+#elif defined(A2P_NEON)
+    if(std::strcmp(force,"neon")==0)return ISA::NEON;
+    if(std::strcmp(force,"a72")==0)return ISA::CortexA72;
+    if(std::strcmp(force,"a76")==0)return ISA::CortexA76;
 #endif
   }
   return best;
