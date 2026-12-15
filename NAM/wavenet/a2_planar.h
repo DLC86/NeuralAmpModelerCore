@@ -153,7 +153,7 @@ template<int C> struct HeadView {
 enum class ISA { Scalar,SSE2,AVX,AVX2,NEON };
 inline ISA BestISA() noexcept {
 #if defined(A2P_X86)
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
   int r[4]={}; __cpuid(r,0); const int leaves=r[0];
   __cpuidex(r,1,0); const unsigned ecx=static_cast<unsigned>(r[2]);
   if ((ecx & ((1u<<27)|(1u<<28)))==((1u<<27)|(1u<<28)) && (_xgetbv(0)&6)==6) {

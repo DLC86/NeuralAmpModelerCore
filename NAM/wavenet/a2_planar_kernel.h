@@ -25,7 +25,7 @@
 
 
 template<int C, int NV, bool Ramp>
-A2P_INLINE void A2P_NAME(tile)(const LayerView& v, int f) noexcept {
+A2P_ENTRY void A2P_NAME(tile)(const LayerView& v, int f) noexcept {
   A2P_VEC a[16], d[16];
 #define SEED(n) a[n]=A2P_SPLAT(v.bias[(n)/NV])
   A2P_EACH(C*NV, SEED);
