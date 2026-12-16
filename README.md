@@ -26,3 +26,7 @@ This library uses [Eigen](http://eigen.tuxfamily.org) to do the linear algebra r
 
 Development of version 0.4.0 of this library has been generously supported by [TONE3000](https://tone3000.com). 
 **Thank you!**
+
+## Credits and acknowledgements
+
+The latest A2 optimizations developed in this fork's [planar SIMD branch](https://github.com/DLC86/NeuralAmpModelerCore/tree/feature/a2-planar-simd) build on **[TONE3000](https://github.com/tone-3000)**'s MIT-licensed [nam-a2-engine](https://github.com/tone-3000/nam-a2-engine), especially the planar time-lane SIMD kernels and explicit register tiling. The adaptations for the shared static and parametric runtime are maintained by DLC86; see the branch's implementation documentation and original license.
