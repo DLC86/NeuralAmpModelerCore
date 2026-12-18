@@ -18,7 +18,8 @@ enum class LinearImplementation
 {
   Auto, ///< Choose direct or FFT convolution from the impulse-response length.
   Direct, ///< Legacy per-sample direct convolution.
-  FFT ///< Zero-latency partitioned FFT convolution.
+  FFT, ///< Zero-latency partitioned Eigen FFT convolution.
+  PFFFT ///< Same partition scheduler with PFFFT (optional build feature).
 };
 
 /// \brief Basic linear model

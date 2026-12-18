@@ -321,6 +321,9 @@ inline ISA SelectedISA() noexcept {
     if(std::strcmp(force,"a76")==0)return ISA::CortexA76;
 #endif
   }
+  const char* disable = std::getenv("NAM_DISABLE_A2_ARM_SPECIALIZED");
+  if (disable && std::strcmp(disable,"1")==0 && (best==ISA::CortexA72 || best==ISA::CortexA76))
+    return ISA::NEON;
   return best;
 }
 #undef A2P_TARGET

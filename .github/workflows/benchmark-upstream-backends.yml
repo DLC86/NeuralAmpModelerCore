@@ -1,0 +1,117 @@
+name: Benchmark upstream DSP alternatives
+on:
+  push:
+    branches: [feature/upstream-dsp-backends]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-backends-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: Linux x64
+            arch: x64
+          - os: ubuntu-24.04-arm
+            label: Linux ARM64
+            arch: arm64
+          - os: macos-15-intel
+            label: macOS Intel
+            arch: x64
+          - os: macos-15
+            label: macOS Apple Silicon
+            arch: arm64
+          - os: windows-2022
+            label: Windows x64
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - name: Configure Eigen mirror
+        shell: bash
+        run: git config --global url.https://github.com/eigenteam/eigen-git-mirror.git.insteadOf https://gitlab.com/libeigen/eigen.git
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Configure native Unix build
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "${{ matrix.arch }}" == x64 ]]; then
+            flags="-march=native"
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            flags="-mcpu=apple-m1"
+          else
+            flags="-mcpu=native"
+          fi
+          cmake -S . -B build-comparison -DCMAKE_BUILD_TYPE=Release -DNAM_ENABLE_PFFFT=ON -DCMAKE_CXX_FLAGS="$flags" -DCMAKE_C_FLAGS="$flags"
+          cmake --build build-comparison --parallel 3 --target bench_upstream_backends test_upstream_film test_upstream_time_scale
+      - name: Configure native Windows x64 build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S . -B build-comparison -A x64 -DNAM_ENABLE_PFFFT=ON -DCMAKE_CXX_FLAGS="/arch:AVX2 /EHsc /bigobj" -DCMAKE_C_FLAGS="/arch:AVX2"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-comparison --config Release --parallel 3 --target bench_upstream_backends test_upstream_film test_upstream_time_scale
+          exit $LASTEXITCODE
+      - name: Numerical and parametric regression
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bin=build-comparison/tools
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$bin/Release"; suffix=".exe"; fi
+          "$bin/bench_upstream_backends$suffix" --verify-only
+          "$bin/test_upstream_film$suffix"
+          "$bin/test_upstream_time_scale$suffix"
+          NAM_DISABLE_A2_PLANAR=1 "$bin/test_upstream_film$suffix"
+          NAM_DISABLE_A2_PLANAR=1 "$bin/test_upstream_time_scale$suffix"
+          NAM_CONV_BACKEND=tiled "$bin/test_upstream_film$suffix"
+          NAM_CONV_BACKEND=tiled "$bin/test_upstream_time_scale$suffix"
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            NAM_DISABLE_A2_ARM_SPECIALIZED=1 "$bin/test_upstream_time_scale$suffix"
+          fi
+      - name: Benchmark (25000 callbacks per row)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p benchmark-results
+          bin=build-comparison/tools
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$bin/Release"; suffix=".exe"; fi
+          {
+            echo "Runner: ${{ matrix.label }}"
+            echo "SHA: $GITHUB_SHA"
+            uname -a
+            if [[ "$RUNNER_OS" == Linux ]]; then lscpu; fi
+            if [[ "$RUNNER_OS" == macOS ]]; then sysctl -n machdep.cpu.brand_string || true; fi
+            if [[ "$RUNNER_OS" == Windows ]]; then powershell -NoProfile -Command 'Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors'; fi
+            cmake --version
+          } > benchmark-results/system.txt
+          "$bin/bench_upstream_backends$suffix" --blocks 25000 | tee benchmark-results/timing.csv
+          python tools/summarize_upstream_backends.py benchmark-results/timing.csv > benchmark-results/summary.md
+          cat benchmark-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-benchmark-${{ matrix.os }}
+          path: benchmark-results/
+          if-no-files-found: warn

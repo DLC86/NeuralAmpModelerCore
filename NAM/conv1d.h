@@ -3,6 +3,7 @@
 #include <Eigen/Dense>
 #include <vector>
 #include "ring_buffer.h"
+#include "tiled_convolution.h"
 
 namespace nam
 {
@@ -152,6 +153,10 @@ protected:
   int _num_groups;
 
 private:
+  bool _use_tiled = false;
+  tiled::PackedConvolution _tiled;
+  std::vector<const float*> _tiled_windows;
+  void _pack_tiled();
   RingBuffer _input_buffer; // Ring buffer for input (channels x buffer_size)
   Eigen::VectorXf _cached_prewarm_state;
   bool _has_cached_prewarm_state = false;

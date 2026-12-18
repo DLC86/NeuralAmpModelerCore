@@ -2,6 +2,8 @@
 
 #include <cassert>
 #include <cmath> // expf
+#include <cstdlib>
+#include <cstring>
 #include <iostream> // std::cerr (kept for potential debug use)
 #include <stdexcept> // std::invalid_argument
 #include <functional>
@@ -14,6 +16,7 @@
 #include <Eigen/Dense>
 
 #include "json.hpp"
+
 
 namespace nam
 {
@@ -258,6 +261,12 @@ public:
   ActivationLeakyReLU(float ns) { negative_slope = ns; }
   void apply(float* data, long size) override
   {
+    if (_vectorized && negative_slope >= 0.f && negative_slope <= 1.f)
+    {
+      Eigen::Map<Eigen::ArrayXf> x(data, size);
+      x = x.max(x * negative_slope);
+      return;
+    }
     for (long pos = 0; pos < size; pos++)
     {
       data[pos] = leaky_relu(data[pos], negative_slope);
@@ -266,6 +275,7 @@ public:
 
 private:
   float negative_slope = 0.01;
+  bool _vectorized = [] { const char* mode = std::getenv("NAM_CONV_BACKEND"); return mode && std::strcmp(mode, "tiled") == 0; }();
 };
 
 class ActivationPReLU : public Activation

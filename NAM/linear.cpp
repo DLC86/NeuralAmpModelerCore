@@ -12,7 +12,7 @@
 
 #include "registry.h"
 
-#include <unsupported/Eigen/FFT>
+#include "linear_fft_backend.h"
 
 namespace
 {
@@ -95,7 +95,7 @@ struct nam::LinearFFTState
 
   struct Tier
   {
-    Eigen::FFT<float> fft;
+    LinearFFTBackend fft;
     int offset = 0;
     int block_size = 0;
     int fft_size = 0;
@@ -243,7 +243,7 @@ bool nam::Linear::SupportsArbitrarySampleRate()
 
 void nam::Linear::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
 {
-  if (this->_active_implementation == LinearImplementation::FFT)
+  if (this->_active_implementation == LinearImplementation::FFT || this->_active_implementation == LinearImplementation::PFFFT)
     this->_process_fft(input, output, num_frames);
   else
     this->_process_direct(input, output, num_frames);
@@ -303,12 +303,17 @@ void nam::Linear::_configure_implementation()
 {
   if (this->_requested_implementation == LinearImplementation::Direct)
     this->_active_implementation = LinearImplementation::Direct;
-  else if (this->_requested_implementation == LinearImplementation::FFT)
-    this->_active_implementation = LinearImplementation::FFT;
+  else if (this->_requested_implementation == LinearImplementation::FFT ||
+           this->_requested_implementation == LinearImplementation::PFFFT)
+    this->_active_implementation = this->_requested_implementation;
   else
     this->_active_implementation = linear::select_implementation(this->_receptive_field);
 
-  if (this->_active_implementation == LinearImplementation::FFT)
+#ifndef NAM_ENABLE_PFFFT
+  if (this->_active_implementation == LinearImplementation::PFFFT)
+    throw std::runtime_error("Core was built without NAM_ENABLE_PFFFT");
+#endif
+  if (this->_active_implementation == LinearImplementation::FFT || this->_active_implementation == LinearImplementation::PFFFT)
     this->_configure_fft_state();
   else
     this->_fft_state.reset();
@@ -345,10 +350,10 @@ void nam::Linear::_configure_fft_state()
                              : std::min(2, _ceil_div(this->_receptive_field - offset, block_size));
 
     auto& tier = state.tiers.emplace_back();
-    tier.fft.SetFlag(Eigen::FFT<float>::HalfSpectrum);
     tier.offset = offset;
     tier.block_size = block_size;
     tier.fft_size = 2 * block_size;
+    tier.fft.Prepare(tier.fft_size, _active_implementation == LinearImplementation::PFFFT);
     tier.spectrum_size = block_size + 1;
     tier.num_partitions = partitions;
     tier.runs_inline = first_tier;
@@ -588,6 +593,8 @@ nam::LinearImplementation nam::linear::parse_implementation(const std::string& i
     return LinearImplementation::Direct;
   if (normalized == "fft" || normalized == "partitioned_fft" || normalized == "partitioned-fft")
     return LinearImplementation::FFT;
+  if (normalized == "pffft")
+    return LinearImplementation::PFFFT;
   throw std::runtime_error("Unsupported Linear implementation: " + implementation);
 }
 
@@ -598,6 +605,7 @@ std::string nam::linear::implementation_to_string(const LinearImplementation imp
     case LinearImplementation::Auto: return "auto";
     case LinearImplementation::Direct: return "direct";
     case LinearImplementation::FFT: return "fft";
+    case LinearImplementation::PFFFT: return "pffft";
   }
   throw std::runtime_error("Unsupported Linear implementation enum");
 }

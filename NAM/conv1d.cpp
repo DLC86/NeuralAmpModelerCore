@@ -77,6 +77,14 @@ void Conv1D::set_weights_(std::vector<float>::iterator& weights)
       _ramp_bias_changed |= (d != 0.f);
     } else this->_bias(i) = v;
   }
+  if (_use_tiled && !capture)
+    _pack_tiled();
+}
+
+void Conv1D::_pack_tiled()
+{
+  _tiled.Pack([&](int k, int o, int i) { return _weight[k](o, i); },
+              [&](int o) { return _bias.size() ? _bias(o) : 0.f; });
 }
 
 void Conv1D::set_size_(const int in_channels, const int out_channels, const int kernel_size, const bool do_bias,
@@ -145,6 +153,14 @@ void Conv1D::set_size_(const int in_channels, const int out_channels, const int 
   _cached_prewarm_state.resize(in_channels);
   _cached_prewarm_state.setZero();
   _has_cached_prewarm_state = false;
+  // Grouped and depthwise retain the existing compact/optimized paths.
+  _use_tiled = tiled::Enabled() && !_is_depthwise && groups == 1;
+  if (_use_tiled)
+  {
+    _tiled.Prepare(in_channels, out_channels, kernel_size);
+    _tiled_windows.resize(kernel_size);
+    _pack_tiled();
+  }
 }
 
 void Conv1D::SetDilationScale(const int scale)
@@ -220,7 +236,14 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
   // For kernel tap k with offset, we need to read from _write_pos + offset
   // The offset is negative (looking back), so _write_pos + offset reads from earlier positions
 
-  if (this->_is_depthwise)
+  if (_use_tiled)
+  {
+    const int taps = static_cast<int>(_weight.size());
+    for (int k = 0; k < taps; ++k)
+      _tiled_windows[k] = _input_buffer.Read(num_frames, (taps - 1 - k) * _dilation).data();
+    _tiled.Process(_tiled_windows.data(), _output.data(), num_frames);
+  }
+  else if (this->_is_depthwise)
   {
     // Depthwise convolution uses += accumulation, so needs setZero
     _output.leftCols(num_frames).setZero();
@@ -731,7 +754,7 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
   }
 
   // Add bias if present
-  if (this->_bias.size() > 0)
+  if (!_use_tiled && this->_bias.size() > 0)
   {
 #ifdef NAM_USE_INLINE_GEMM
     // Inline bias addition for small channel counts

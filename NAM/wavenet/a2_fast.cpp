@@ -23,6 +23,8 @@
 // NeuralAudio fast A2 direct kernel weight smoothing
   #include "a2_simd.h"
   #include "a2_planar.h"
+  #include "../tiled_convolution.h"
+  #include "../activations.h"
 
   #include <algorithm>
   #include <array>
@@ -192,8 +194,11 @@ public:
   static constexpr int kBottleneck = Channels;
   static constexpr int kHeadIn = Channels;
 
-  A2FastModel(std::vector<float> weights, double expected_sample_rate);
-  A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate);
+  using ActivationArray = std::array<activations::Activation::Ptr, kNumLayers>;
+  A2FastModel(std::vector<float> weights, double expected_sample_rate, ActivationArray acts = {},
+              bool use_tiled = tiled::Enabled());
+  A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate,
+              ActivationArray acts, bool use_tiled, bool use_planar);
   std::unique_ptr<DSP> CloneForPhase() const override;
   void SetTimeScale(int scale) override;
   bool SupportsStridedProcess() const override { return true; }
@@ -238,6 +243,8 @@ private:
     // Dilated conv (Channels -> Bottleneck), column-major per tap.
     // Flat size = kernel_size * Channels * Bottleneck.
     std::vector<float> conv_w, conv_delta;
+    tiled::PackedConvolution tiled_conv;
+    activations::Activation::Ptr activation; // null = standard LeakyReLU
     std::array<float, Channels> conv_b{}, conv_b_delta{};
 
     // Input mixin (cond_size=1 -> Bottleneck), no bias.
@@ -269,7 +276,9 @@ private:
   };
 
   std::array<Layer, kNumLayers> _layers;
-  const bool _use_planar=NAM_A2_RING_MODE==1 && a2_planar::Enabled();
+  const ActivationArray _activations;
+  const bool _use_tiled;
+  const bool _use_planar;
   const a2_planar::Backend<Channels> _planar_backend=a2_planar::GetBackend<Channels>(a2_planar::SelectedISA());
   std::array<a2_planar::Ring<Channels>,kNumLayers> _planar_layers;
   a2_planar::Ring<Channels> _planar_head;
@@ -337,14 +346,18 @@ private:
 // Construction
 // -----------------------------------------------------------------------------
 template <int Channels>
-A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_sample_rate)
-: A2FastModel(std::make_shared<const std::vector<float>>(std::move(weights)), expected_sample_rate)
+A2FastModel<Channels>::A2FastModel(std::vector<float> weights, double expected_sample_rate,
+                                   ActivationArray acts, bool use_tiled)
+: A2FastModel(std::make_shared<const std::vector<float>>(std::move(weights)), expected_sample_rate,
+              std::move(acts), use_tiled, !use_tiled && NAM_A2_RING_MODE==1 && a2_planar::Enabled())
 {
 }
 
 template <int Channels>
-A2FastModel<Channels>::A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate)
-: DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate), _initial_weights(std::move(weights))
+A2FastModel<Channels>::A2FastModel(std::shared_ptr<const std::vector<float>> weights, double expected_sample_rate,
+                                   ActivationArray acts, bool use_tiled, bool use_planar)
+: DSP(/*in_channels=*/1, /*out_channels=*/1, expected_sample_rate), _activations(std::move(acts)),
+  _use_tiled(use_tiled), _use_planar(use_planar), _initial_weights(std::move(weights))
 {
   for (int i = 0; i < kNumLayers; i++)
   {
@@ -353,6 +366,9 @@ A2FastModel<Channels>::A2FastModel(std::shared_ptr<const std::vector<float>> wei
     _layers[i].max_lookback = (kKernelSizes[i] - 1) * kDilations[i];
     _layers[i].conv_w.assign(static_cast<size_t>(kKernelSizes[i]) * Channels * Channels, 0.0f);
     _layers[i].conv_delta.assign(_layers[i].conv_w.size(), 0.0f);
+    _layers[i].activation = _activations[i];
+    if (_use_tiled)
+      _layers[i].tiled_conv.Prepare(Channels, Channels, kKernelSizes[i]);
   }
 
   _load_weights(*_initial_weights);
@@ -365,7 +381,7 @@ std::unique_ptr<DSP> A2FastModel<Channels>::CloneForPhase() const
 {
   if (_weights_modified)
     return nullptr;
-  auto clone = std::make_unique<A2FastModel<Channels>>(_initial_weights, GetExpectedSampleRate());
+  auto clone = std::make_unique<A2FastModel<Channels>>(_initial_weights, GetExpectedSampleRate(), _activations, _use_tiled, _use_planar);
   clone->SetTimeScale(_time_scale);
   clone->SetPrewarmOnReset(GetPrewarmOnReset());
   return clone;
@@ -457,6 +473,9 @@ void A2FastModel<Channels>::_load_weights(std::span<const float> weights)
     }
     for (int i = 0; i < Channels; i++)
       L.conv_b[i] = take();
+    if (_use_tiled)
+      L.tiled_conv.Pack([&](int k, int o, int c) { return L.conv_w[(k * Channels + c) * Channels + o]; },
+                        [&](int o) { return L.conv_b[o]; });
 
     // Input mixin: 1 -> Bottleneck, no bias. Read order: for i in Bottleneck: for j in 1.
     for (int i = 0; i < Channels; i++)
@@ -699,6 +718,24 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
   const float* windows[K];
   for (int k = 0; k < K; ++k)
     windows[k] = L.history.data() + static_cast<size_t>(tap_base_phys(K - 1 - k)) * Channels;
+  if (_use_tiled)
+  {
+    L.tiled_conv.Process(windows, _z.data(), num_frames);
+    using Mat = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
+    using Vec = Eigen::Matrix<float, Channels, 1>;
+    using Weights = Eigen::Matrix<float, Channels, Channels>;
+    Eigen::Map<Mat> z(_z.data(), Channels, num_frames);
+    Eigen::Map<Mat> head(_head_sum.data(), Channels, num_frames);
+    Eigen::Map<Mat> lin(_layer_in.data(), Channels, num_frames);
+    Eigen::Map<const Eigen::RowVectorXf> condition(cond, num_frames);
+    z.noalias() += Eigen::Map<const Vec>(L.mixin_w.data()) * condition;
+    if (L.activation) L.activation->apply(z.data(), z.size());
+    else z = z.cwiseMax(z * kLeakySlope);
+    head += z;
+    lin.noalias() += Eigen::Map<const Weights>(L.l1x1_w.data()) * z;
+    lin.colwise() += Eigen::Map<const Vec>(L.l1x1_b.data());
+    return;
+  }
   const a2_simd::LayerView simdView{windows, L.conv_w.data(), L.conv_b.data(),
     L.mixin_w.data(), L.l1x1_w.data(), L.l1x1_b.data(), cond,
     _layer_in.data(), _head_sum.data(), K, num_frames};
@@ -1080,7 +1117,7 @@ void A2FastModel<Channels>::_layer_forward_smooth(Layer& L, const float* cond, i
   const a2_simd::RampView rampView{baseView, _block_alphas, L.conv_delta.data(),
     L.conv_b_delta.data(), L.mixin_delta.data(), L.l1x1_delta.data(),
     L.l1x1_b_delta.data(), L.conv_ramps, L.l1x1_ramps};
-  if (a2_simd::ProcessRamp<Channels>(rampView)) return;
+  if (!_use_tiled && a2_simd::ProcessRamp<Channels>(rampView)) return;
 
   using MatCC = Eigen::Matrix<float, Channels, Channels>;
   using MatCDyn = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
@@ -1089,11 +1126,16 @@ void A2FastModel<Channels>::_layer_forward_smooth(Layer& L, const float* cond, i
   Eigen::Map<MatCDyn> lin(_layer_in.data(), Channels, frames);
   const float* alpha = _block_alphas;
 
-  z.setZero();
-  for (int k = 0; k < K; ++k)
+  if (_use_tiled)
+    L.tiled_conv.Process(windows.data(), _z.data(), frames);
+  else
   {
-    Eigen::Map<const MatCDyn> x(&L.history[static_cast<size_t>(tap_base(K - 1 - k)) * Channels], Channels, frames);
-    z.noalias() += Eigen::Map<const MatCC>(&L.conv_w[static_cast<size_t>(k) * Channels * Channels]) * x;
+    z.setZero();
+    for (int k = 0; k < K; ++k)
+    {
+      Eigen::Map<const MatCDyn> x(&L.history[static_cast<size_t>(tap_base(K - 1 - k)) * Channels], Channels, frames);
+      z.noalias() += Eigen::Map<const MatCC>(&L.conv_w[static_cast<size_t>(k) * Channels * Channels]) * x;
+    }
   }
   if (L.conv_ramps)
   {
@@ -1114,10 +1156,15 @@ void A2FastModel<Channels>::_layer_forward_smooth(Layer& L, const float* cond, i
     float* sf = hsum + static_cast<size_t>(f) * Channels;
     for (int o = 0; o < Channels; ++o)
     {
-      const float v = zf[o] + L.conv_b[o] + a * L.conv_b_delta[o] + (L.mixin_w[o] + a * L.mixin_delta[o]) * cond[f];
-      zf[o] = v < 0 ? v * kLeakySlope : v;
-      sf[o] += zf[o];
+      const float v = zf[o] + (_use_tiled ? 0.f : L.conv_b[o]) + a * L.conv_b_delta[o] + (L.mixin_w[o] + a * L.mixin_delta[o]) * cond[f];
+      zf[o] = L.activation ? v : (v < 0 ? v * kLeakySlope : v);
+      if (!L.activation) sf[o] += zf[o];
     }
+  }
+  if (L.activation)
+  {
+    L.activation->apply(z.data(), z.size());
+    Eigen::Map<MatCDyn>(_head_sum.data(), Channels, frames) += z;
   }
   lin.noalias() += Eigen::Map<const MatCC>(L.l1x1_w.data()) * z;
   if (L.l1x1_ramps)
@@ -1341,13 +1388,15 @@ void A2FastModel<Channels>::process_strided(const NAM_SAMPLE* in0, int inputStri
 struct A2FastConfig : public ModelConfig
 {
   int channels = 0;
+  bool use_tiled = tiled::Enabled();
+  std::array<activations::Activation::Ptr, kNumLayers> acts{};
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
     if (channels == 3)
-      return std::make_unique<A2FastModel<3>>(std::move(weights), sampleRate);
+      return std::make_unique<A2FastModel<3>>(std::move(weights), sampleRate, acts, use_tiled);
     if (channels == 8)
-      return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate);
+      return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate, acts, use_tiled);
     throw std::runtime_error("A2FastConfig: unsupported channel count " + std::to_string(channels));
   }
 };
@@ -1588,6 +1637,36 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   return out;
 }
 
+// Separate opt-in detector: keep the original LeakyReLU-only contract for
+// FiLMA2, HyperA2 and external factories. The static tiled path can also
+// accept Tanh/Fasttanh, including per-layer mixtures.
+std::unique_ptr<ModelConfig> try_create_a2_tiled_config(const nlohmann::json& config)
+{
+  if (!tiled::Enabled() || !config.contains("layers") || !config["layers"].is_array()
+      || config["layers"].size() != 1 || !config["layers"][0].is_object())
+    return nullptr;
+  const auto& layer = config["layers"][0];
+  if (!layer.contains("activation") || !layer["activation"].is_array()
+      || layer["activation"].size() != kNumLayers)
+    return nullptr;
+  auto normalized = config;
+  auto out = std::make_unique<A2FastConfig>();
+  out->use_tiled = true;
+  for (int i = 0; i < kNumLayers; ++i)
+  {
+    const auto& a = layer["activation"][i];
+    const auto type = a.is_string() ? a.get<std::string>() :
+      (a.is_object() ? a.value("type", std::string{}) : std::string{});
+    if (type == "Tanh" || type == "Fasttanh")
+    {
+      out->acts[i] = activations::Activation::get_activation(type);
+      normalized["layers"][0]["activation"][i] = {{"type","LeakyReLU"},{"negative_slope",kLeakySlope}};
+    }
+  }
+  if (!is_a2_shape(normalized, &out->channels)) return nullptr;
+  return out;
+}
+
 } // namespace a2_fast
 } // namespace wavenet
 } // namespace nam
@@ -1631,6 +1710,7 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   if (!is_a2_shape(config, &channels))
     throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
   auto fallback = wavenet::a2_fast::create_a2_fast_config(config, sampleRate);
+  if (tiled::Enabled()) return fallback;
   return std::make_unique<FactoryConfig>(channels == 3 ? SlimmingMode::Lite : SlimmingMode::Full,
                                         std::move(fallback));
 }

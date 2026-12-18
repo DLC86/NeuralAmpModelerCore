@@ -65,6 +65,9 @@ bool is_a2_shape(const nlohmann::json& config, int* channels);
 /// \pre is_a2_shape(config, ...) returned true.
 std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate);
 
+/// Opt-in tiled static A2 factory, also accepts Tanh/Fasttanh. Null on mismatch.
+std::unique_ptr<ModelConfig> try_create_a2_tiled_config(const nlohmann::json& config);
+
 /// Returns true only for the specialized A2Fast DSP implementation.
 bool is_a2_fast_dsp(const nam::DSP* dsp);
 

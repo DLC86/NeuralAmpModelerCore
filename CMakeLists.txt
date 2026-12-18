@@ -60,6 +60,15 @@ if(NAM_ENABLE_A2_FAST)
 	add_compile_definitions(NAM_ENABLE_A2_FAST)
 endif()
 
+# Optional experimental FFT implementation (no impact on existing consumers).
+option(NAM_ENABLE_PFFFT "Enable the experimental PFFFT Linear backend" OFF)
+if(NAM_ENABLE_PFFFT)
+    add_library(nam_pffft STATIC Dependencies/pffft/pffft.c Dependencies/pffft/pffft_common.c)
+    set_target_properties(nam_pffft PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_compile_definitions(NAM_ENABLE_PFFFT PFFFT_STATIC_DEFINE)
+    link_libraries(nam_pffft)
+endif()
+
 add_subdirectory(tools)
 
 #file(MAKE_DIRECTORY build/tools)
